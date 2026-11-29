@@ -1383,6 +1383,12 @@ async function runRelay(): Promise<void> {
         if (took) slot = took.slot
         if (old) slot = prev!.slot
         const sessionId = String(msg.sessionId ?? '')
+        // Back after its grace period (a slow daemon restart): awake again, so no 💤 entry left to fork twice.
+        const sleeping = sessionId ? loadSleeping() : {}
+        if (Object.hasOwn(sleeping, sessionId)) {
+          delete sleeping[sessionId]
+          saveSleeping(sleeping)
+        }
         const back = sessionId ? gone.get(sessionId) : undefined
         if (back) {
           // Back within the grace period: no "closed" notice, same number if free.

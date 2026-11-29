@@ -115,6 +115,18 @@ try {
   queue.push({ callback_query: { id: 'w3', from, chat_instance: 'x', data: 'relay:wake:__proto__', message: { message_id: 4002, date: 0, chat, from: { id: 1, is_bot: true, first_name: 'Bot' }, text: 'x' } } })
   await wait(() => calls.some(c => c.method === 'answerCallbackQuery' && c.body.callback_query_id === 'w3'))
   check('__proto__ refused', readFileSync(resumed, 'utf8').trim().split('\n').length === 1)
+
+  // 6. A sleeping session that reconnects late (slow daemon restart) is awake again: entry removed.
+  const lateProc = spawn('sleep', ['120']); procs.push(lateProc)
+  const SID_C = '33333333-3333-3333-3333-333333333333'
+  const c1 = await connect(lateProc.pid!, SID_C)
+  await Bun.sleep(300)
+  c1.destroy()
+  await wait(() => !!sleepFile()[SID_C], 20000)
+  check('C sleeps', !!sleepFile()[SID_C], sleepFile())
+  await connect(lateProc.pid!, SID_C)
+  await wait(() => !sleepFile()[SID_C])
+  check('late reconnect removes the entry', !sleepFile()[SID_C], sleepFile())
 } finally {
   relay.kill(); procs.forEach(p => p.kill()); server.stop(true)
   console.log(failed ? `${failed} FAILED` : 'ALL PASS')
