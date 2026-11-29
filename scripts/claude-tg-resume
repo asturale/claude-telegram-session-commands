@@ -122,7 +122,8 @@ def first_prompt(path):
 
 def excerpt(path, limit=4000, part=300, recent=False):
     """The user's requests and the Telegram replies, as input for the summary.
-    Too long: the beginning and the end, mostly the end when `recent`."""
+    Too long: the beginning and the end. With `recent`: the first request (the
+    goal) and then the latest messages whole, back as far as `limit` allows."""
     parts = []
     with open(path, "rb") as fh:
         for line in fh:
@@ -139,7 +140,19 @@ def excerpt(path, limit=4000, part=300, recent=False):
                 for x in content:
                     if x.get("type") == "tool_use" and x.get("name", "").endswith("__reply"):
                         parts.append("Claude: " + str((x.get("input") or {}).get("text", "")))
-    parts = [re.sub(r"\s+", " ", p).strip()[:part] for p in parts if p.strip()]
+    parts = [re.sub(r"\s+", " ", p).strip() for p in parts if p.strip()]
+    if recent and parts:
+        # The last replies hold what is open now: cut nothing from them, and skip the middle.
+        tail, size = [], len(parts[0][:500])
+        for p in reversed(parts[1:]):
+            p = p[:part]
+            if size + len(p) > limit:
+                break
+            tail.insert(0, p)
+            size += len(p)
+        gap = ["…"] if len(tail) < len(parts) - 1 else []
+        return "\n".join([parts[0][:500]] + gap + tail)
+    parts = [p[:part] for p in parts]
     text = "\n".join(parts)
     if len(text) > limit:  # beginning and end: that's where the topic and the outcome are
         head = limit // 4 if recent else limit * 2 // 3
@@ -392,13 +405,18 @@ if sys.argv[1] == "recap":
     f = next((HOME / ".claude/projects").glob(f"*/{sys.argv[2] if len(sys.argv) > 2 else '-'}.jsonl"), None)
     if not f:
         sys.exit(0)
-    TITLE_MODEL = setting("CLAUDE_TG_RECAP_MODEL", TITLE_MODEL or "haiku")
-    r = summarize(f, "Recap it for the user, who wants to know at a glance where this session stands. "
-                     "Write 3 to 5 short lines, each starting with \"• \", in the language of the "
-                     "conversation: what it is about, what has been done, and what is still open or "
-                     "waiting for the user (say so explicitly if something waits for them). Plain "
-                     "text, no markdown, no introduction. Only the lines.",
-                  limit=1200, lines=8, timeout=90, text=excerpt(f, limit=12000, part=600, recent=True))
+    TITLE_MODEL = setting("CLAUDE_TG_RECAP_MODEL", "sonnet")
+    # The style of Claude Code's own recap when you come back to a session: the
+    # current state, not the history. The excerpt is the goal plus the latest messages.
+    r = summarize(f, "The user stepped away and is coming back. Recap where the conversation stands NOW "
+                     "in exactly 3 short lines, in the language the user writes in, addressing the user as "
+                     "\"you\", each line starting with \"• \" and a label in that language: 1. Goal: the "
+                     "overall goal and the current task. 2. Waiting for you: every action or decision still "
+                     "open for the user, also one asked a while ago unless a later message shows it was done "
+                     "or dropped; \"nothing\" only if there is none. 3. Next step: the one next action. "
+                     "Skip root-cause narrative, fix internals and finished work. Plain text, no markdown, "
+                     "no introduction. Only the lines.",
+                  limit=1000, lines=5, timeout=90, text=excerpt(f, limit=16000, part=3000, recent=True))
     subprocess.run(["rm", "-rf", str(project_dir(TITLES.parent / "titles"))])
     if r:
         print(r)
