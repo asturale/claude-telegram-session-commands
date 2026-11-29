@@ -405,7 +405,7 @@ if sys.argv[1] == "recap":
     f = next((HOME / ".claude/projects").glob(f"*/{sys.argv[2] if len(sys.argv) > 2 else '-'}.jsonl"), None)
     if not f:
         sys.exit(0)
-    TITLE_MODEL = setting("CLAUDE_TG_RECAP_MODEL", "sonnet")
+    TITLE_MODEL = setting("CLAUDE_TG_RECAP_MODEL", "opus")  # sonnet wrote "nothing waits" next to an open question
     # The style of Claude Code's own recap when you come back to a session: the
     # current state, not the history. The excerpt is the goal plus the latest messages.
     r = summarize(f, "The user stepped away and is coming back. Recap where the conversation stands NOW "
@@ -413,7 +413,7 @@ if sys.argv[1] == "recap":
                      "\"you\", each line starting with \"• \" and a label in that language: 1. Goal: the "
                      "overall goal and the current task. 2. Waiting for you: every action or decision still "
                      "open for the user, also one asked a while ago unless a later message shows it was done "
-                     "or dropped; \"nothing\" only if there is none. 3. Next step: the one next action. "
+                     "or dropped, all on that one line; \"nothing\" only if there is none, never \"nothing\" followed by open items. 3. Next step: the one next action. "
                      "Skip root-cause narrative, fix internals and finished work. Plain text, no markdown, "
                      "no introduction. Only the lines.",
                   limit=1000, lines=5, timeout=90, text=excerpt(f, limit=16000, part=3000, recent=True))
