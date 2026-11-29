@@ -134,11 +134,11 @@ case "$mode" in
     ls "$HOME"/.claude/projects/*/"$1".jsonl >/dev/null 2>&1 || { tg-send "Session $1 not found."; exit 1; }
     extra=(--resume "$1" --fork-session)
     src_session="$1"
-    prompt="This earlier conversation was resumed via /resume in Telegram and is now the Telegram session. Summarise in one short Telegram message (reply tool) what it was about and where we left off, then wait for the user. Do not restart."
+    prompt="This earlier conversation was resumed via /resume in Telegram and is now the Telegram session. Send the user one short Telegram message (reply tool) with a recap of where it stands. Exactly 3 short lines in the user's language, each starting with \"• \" and a label: Goal (the overall goal and current task), Waiting for you (every action or decision still open for the user, or nothing), Next step (the one next action). Skip history, root-cause narrative and finished work. Then wait for the user. Do not restart."
     # With the relay it opens next to the current session instead of replacing it.
     if [ -S "$TG_DIR/relay.sock" ]; then
       adds=1
-      prompt="This earlier conversation was resumed via /resume in Telegram, as an extra session next to the others. Summarise in one short Telegram message (reply tool) what it was about and where we left off, then wait for the user. Do not restart."
+      prompt="This earlier conversation was resumed via /resume in Telegram, as an extra session next to the others. Send the user one short Telegram message (reply tool) with a recap of where it stands. Exactly 3 short lines in the user's language, each starting with \"• \" and a label: Goal (the overall goal and current task), Waiting for you (every action or decision still open for the user, or nothing), Next step (the one next action). Skip history, root-cause narrative and finished work. Then wait for the user. Do not restart."
     fi
     ;;
   import)
