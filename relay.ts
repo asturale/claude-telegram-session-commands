@@ -33,6 +33,7 @@
  *                      unless you switch sessions in between
  *                      (with TELEGRAM_NEW_MODEL_MENU=1: pick a model first)
  *   /close [n]         close the active session or session n (`TELEGRAM_CLOSE_CMD`)
+ *                      after asking it (close_check): "yes" closes, anything else asks the owner
  *   /switch [n]        switch to session n (no number: the list)
  *   /progress n, /stop n   handed to session n (without a number: the active one)
  *   /name [n] [name]   name the active session or session n (empty: back to the model name)
@@ -160,7 +161,7 @@ export function startRelayClient(o: {
   menu: MenuItem[]
   onReady: (username: string) => void
   isShuttingDown: () => boolean
-}): void {
+}): (msg: Msg) => boolean {
   const { bot } = o
   const log = (s: string) => process.stderr.write(`telegram channel: ${s}\n`)
   // Scripts spawned by this server act on this session.
@@ -213,7 +214,7 @@ export function startRelayClient(o: {
     const s = createConnection(SOCK)
     s.on('connect', () => {
       sock = s
-      writeLine(s, { t: 'hello', pid: process.pid, version: VERSION, sessionId: process.env.CLAUDE_CODE_SESSION_ID ?? '' })
+      writeLine(s, { t: 'hello', pid: process.pid, version: VERSION, sessionId: process.env.CLAUDE_CODE_SESSION_ID ?? '', closeCheck: true })
       log('connected to relay')
     })
     onLines(s, msg => {
@@ -263,6 +264,12 @@ export function startRelayClient(o: {
     void bot.api.setMyCommands(commands, { scope: { type: 'all_private_chats' } }).catch(() => {})
     connect()
   })()
+  // For tools that answer the relay (close_check): false while not connected.
+  return msg => {
+    if (!sock) return false
+    writeLine(sock, msg)
+    return true
+  }
 }
 
 function spawnRelay(): void {
@@ -290,6 +297,9 @@ type Client = {
   lastActive: number
   replaced: boolean
   closing: boolean
+  closeCheck: boolean // its server.ts has the close_check tool
+  closeAsk: { chat: string, msgId: number, late: boolean, timer: ReturnType<typeof setTimeout> } | null
+  closeNote: string // the session's note for the owner, sent with the "closed" notice
   nameTries: number
   nameTimer: ReturnType<typeof setTimeout> | null
 }
@@ -668,17 +678,71 @@ async function runRelay(): Promise<void> {
     if (sent && (prompt || update)) pendingNew.set(`${chat}:${sent.message_id}`, { prompt, update })
   }
 
-  const askClose = async (chat: string, c: Client | null) => {
+  // /close and ✕: a session whose server.ts has the close_check tool is asked
+  // first whether it is done. "yes" closes it; "no", "unsure" or no answer
+  // within CLOSE_ASK_MS asks the owner. Older sessions: a plain yes/no question.
+  const CLOSE_ASK_MS = 60_000
+  const closeButtons = (c: Client) => ({ inline_keyboard: [[
+    { text: 'Close anyway', callback_data: `relay:close:${c.pid}` },
+    { text: 'Keep open', callback_data: `relay:cancel:${c.pid}` },
+  ]] })
+  const endCloseAsk = (c: Client) => {
+    if (c.closeAsk) clearTimeout(c.closeAsk.timer)
+    c.closeAsk = null
+  }
+  const closeNow = (c: Client) => {
+    endCloseAsk(c)
+    c.closing = true
+    void runWith(CLOSE_CMD!, [], c.pid, true)
+  }
+
+  const askClose = async (chat: string, c: Client | null, u: Update) => {
     if (!c) {
       await api.sendMessage(chat, 'No active session.').catch(() => {})
       return
     }
-    await api.sendMessage(chat, `Close session ${label(c)}? The conversation is kept and can be resumed later.`, {
-      reply_markup: { inline_keyboard: [[
-        { text: 'Yes, close', callback_data: `relay:close:${c.pid}` },
-        { text: 'No', callback_data: 'relay:cancel' },
-      ]] },
-    }).catch(() => {})
+    if (!c.closeCheck || !CLOSE_CMD) {
+      await api.sendMessage(chat, `Close session ${label(c)}? The conversation is kept and can be resumed later.`, {
+        reply_markup: { inline_keyboard: [[
+          { text: 'Yes, close', callback_data: `relay:close:${c.pid}` },
+          { text: 'No', callback_data: 'relay:cancel' },
+        ]] },
+      }).catch(() => {})
+      return
+    }
+    endCloseAsk(c)
+    const sent = await api.sendMessage(chat, `Asking session ${label(c)} whether it is ready to close…`).catch(() => null)
+    if (!sent || !clients.includes(c)) return
+    const ask = { chat, msgId: sent.message_id, late: false, timer: setTimeout(() => {
+      ask.late = true
+      if (c.closeAsk !== ask || !clients.includes(c)) return
+      void api.editMessageText(chat, ask.msgId, `Session ${label(c)} did not answer within a minute (busy?). Close it anyway?`,
+        { reply_markup: closeButtons(c) }).catch(() => {})
+    }, CLOSE_ASK_MS) }
+    c.closeAsk = ask
+    forward(c, u, '[close-check] The owner wants to close this session (/close). Is your work finished and safe to close: ' +
+      'changes committed and pushed, nothing still running or waiting on you or the owner? Answer only by calling the ' +
+      'close_check tool (ready: yes, no or unsure, with a one-sentence reason). Anything the owner should remember or ' +
+      'pick up later goes in its note: that is sent with the closing notice. No separate reply needed.', true)
+  }
+
+  // The session's close_check answer.
+  const closeAnswer = (c: Client, ready: string, reason: string, note: string) => {
+    const ask = c.closeAsk
+    if (!ask) return // nothing asked, or the owner already decided
+    c.closeNote = note
+    const why = reason ? `: ${reason}` : '.'
+    if (ready === 'yes' && !ask.late) {
+      void api.editMessageText(ask.chat, ask.msgId, `Session ${label(c)} is ready${why} Closing…`).catch(() => {})
+      closeNow(c)
+      return
+    }
+    clearTimeout(ask.timer)
+    ask.late = true // keep closeAsk until a tap: a later answer still updates the text
+    const verdict = ready === 'yes' ? 'says it is ready' : ready === 'no' ? 'is not ready' : 'is not sure'
+    void api.editMessageText(ask.chat, ask.msgId,
+      `Session ${label(c)} ${verdict}${why}${note ? `\n\nNote: ${note}` : ''}\n\nClose it anyway?`,
+      { reply_markup: closeButtons(c) }).catch(() => {})
   }
 
   const nameSession = async (chat: string, c: Client | null, name: string) => {
@@ -781,7 +845,7 @@ async function runRelay(): Promise<void> {
 
   // Hand a session a command of its own (/progress, /stop), without making it
   // the active session. `u` is the update it answers (message or button tap).
-  const forward = (c: Client, u: Update, command: string) => {
+  const forward = (c: Client, u: Update, command: string, plain = false) => {
     const q = u.callback_query
     const m = u.message
     writeLine(c.sock, { t: 'update', update: {
@@ -789,7 +853,8 @@ async function runRelay(): Promise<void> {
       message: {
         message_id: m?.message_id ?? q?.message?.message_id ?? 0, date: Math.floor(Date.now() / 1000),
         chat: m?.chat ?? q?.message?.chat ?? { id: q!.from.id, type: 'private' },
-        from: m?.from ?? q!.from, text: command, entities: [{ type: 'bot_command', offset: 0, length: command.length }],
+        from: m?.from ?? q!.from, text: command,
+        ...(plain ? {} : { entities: [{ type: 'bot_command', offset: 0, length: command.length }] }),
       },
     } })
   }
@@ -870,7 +935,7 @@ async function runRelay(): Promise<void> {
       return true
     }
     if (cm[1] === 'close' && num) {
-      if (target) await askClose(chat, target)
+      if (target) await askClose(chat, target, u)
       else await noSuch()
       return true
     }
@@ -885,7 +950,7 @@ async function runRelay(): Promise<void> {
       if (nm && !c) await api.sendMessage(chat, `No session ${nm[1]}. See /sessions.`).catch(() => {})
       else await nameSession(chat, c, nm ? (nm[2] ?? '').trim() : arg)
     }
-    else await askClose(chat, active)
+    else await askClose(chat, active, u)
     return true
   }
 
@@ -1090,7 +1155,7 @@ async function runRelay(): Promise<void> {
         break
       case 'ask':
         await answer()
-        await askClose(chat, c)
+        await askClose(chat, c, u)
         break
       case 'progress':
         if (!c) {
@@ -1118,12 +1183,12 @@ async function runRelay(): Promise<void> {
           await answer('Not configured (TELEGRAM_CLOSE_CMD).')
           break
         }
-        c.closing = true
         await answer('Closing…')
         await edit(`Closing session ${label(c)}…`)
-        void runWith(CLOSE_CMD, [], c.pid, true)
+        closeNow(c)
         break
       case 'cancel':
+        if (c) endCloseAsk(c)
         await answer()
         await edit('Cancelled.')
         break
@@ -1403,6 +1468,7 @@ async function runRelay(): Promise<void> {
           sock, pid, slot, sessionId,
           name: keptName || (sessionId && loadNames()[sessionId]) || prev?.name || '',
           model: inherited?.model || took?.model || prev?.model || '', status: '', lastActive: Date.now(), replaced: old, closing: false,
+          closeCheck: msg.closeCheck === true, closeAsk: null, closeNote: '',
           nameTries: 0, nameTimer: null,
         }
         clients.push(client)
@@ -1430,6 +1496,8 @@ async function runRelay(): Promise<void> {
         if (ready?.announce && ready.updates.length === 0) notify(`Session ${label(c)} is ready (${modelLabel(ready.model)}).`)
         for (const r of ready?.updates ?? []) deliver(c, r)
         for (const ms of [0, 5000, 20000, 60000]) setTimeout(() => void refresh(c), ms)
+      } else if (msg.t === 'closecheck' && client) {
+        closeAnswer(client, String(msg.ready), String(msg.reason ?? '').slice(0, 500), String(msg.note ?? '').slice(0, 2000))
       } else if (msg.t === 'sent' && client) {
         owners.set(`${msg.chat}:${msg.id}`, client.pid)
         if (owners.size > 5000) owners.delete(owners.keys().next().value!)
@@ -1439,6 +1507,7 @@ async function runRelay(): Promise<void> {
     sock.on('close', () => {
       if (!client || exiting) return
       const c = client
+      endCloseAsk(c)
       clients.splice(clients.indexOf(c), 1)
       log(`session ${c.slot} disconnected (pid ${c.pid})`)
       const wasActive = active === c
@@ -1451,18 +1520,19 @@ async function runRelay(): Promise<void> {
       }
       syncPins(c.closing ? 0 : GRACE_MS)
       if (c.replaced) return
+      const note = c.closing && c.closeNote ? `\n\n📌 ${c.closeNote}` : ''
       const autoNew = c.closing && !active && AUTO_NEW && !!NEW_CMD && !!DEFAULT_MODEL &&
         Date.now() - lastAutoNew > AUTO_NEW_MS
       if (autoNew) {
         lastAutoNew = Date.now()
-        notify(`Session ${label(c)} closed. Opening a fresh session on ${modelLabel(DEFAULT_MODEL)}…`)
+        notify(`Session ${label(c)} closed. Opening a fresh session on ${modelLabel(DEFAULT_MODEL)}…${note}`)
         expectReady.push({ model: DEFAULT_MODEL, until: Date.now() + READY_MS, announce: true, updates: [] })
         void runWith(NEW_CMD!, [DEFAULT_MODEL], undefined, true)
         return
       }
       const tell = () => notify(
         `Session ${label(c)} closed. ` +
-        (active ? `Now talking to ${label(active)}.` : 'No sessions open; start one with /new.'),
+        (active ? `Now talking to ${label(active)}.` : 'No sessions open; start one with /new.') + note,
       )
       if (c.closing || !c.sessionId) return tell()
       const id = c.sessionId

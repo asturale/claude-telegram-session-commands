@@ -727,6 +727,9 @@ mcp.setNotificationHandler(
   },
 )
 
+// Set when connected through the relay (TELEGRAM_RELAY=1), for close_check.
+let relaySend: ((msg: Record<string, unknown>) => boolean) | null = null
+
 mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: [
     {
@@ -803,6 +806,19 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
         required: ['chat_id', 'message_id', 'text'],
       },
     },
+    ...(RELAY ? [{
+      name: 'close_check',
+      description: 'Answer a "[close-check]" message: the owner wants to close this session. "yes" closes it right away; "no" or "unsure" shows the owner your reason and lets them decide. Only call it when asked.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          ready: { type: 'string', enum: ['yes', 'no', 'unsure'], description: 'Is your work finished and safe to close (committed, pushed, nothing running or waiting)?' },
+          reason: { type: 'string', description: 'One short sentence: why.' },
+          note: { type: 'string', description: 'Optional: a reminder or hand-off for the owner, sent with the closing notice.' },
+        },
+        required: ['ready', 'reason'],
+      },
+    }] : []),
   ],
 }))
 
@@ -909,6 +925,14 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         mkdirSync(INBOX_DIR, { recursive: true })
         writeFileSync(path, buf)
         return { content: [{ type: 'text', text: path }] }
+      }
+      case 'close_check': {
+        const ready = String(args.ready)
+        if (!['yes', 'no', 'unsure'].includes(ready)) throw new Error('ready: yes, no or unsure')
+        if (!relaySend?.({ t: 'closecheck', ready, reason: String(args.reason ?? ''), note: String(args.note ?? '') })) {
+          throw new Error('not connected to the relay')
+        }
+        return { content: [{ type: 'text', text: ready === 'yes' ? 'sent: the session closes now' : 'sent: the owner decides' }] }
       }
       case 'edit_message': {
         assertAllowedChat(args.chat_id as string)
@@ -1923,7 +1947,7 @@ bot.catch(err => {
 // (MCP stdin keeps it running). Outbound tools kept working but the bot was
 // deaf to inbound messages until a full restart.
 if (HEADLESS) {}
-else if (RELAY) startRelayClient({
+else if (RELAY) relaySend = startRelayClient({
   bot,
   menu: sessionMenu,
   onReady: username => { botUsername = username },
