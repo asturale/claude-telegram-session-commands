@@ -68,6 +68,48 @@ if [ "$mode" = mode ] || [ "$mode" = mode-inplace ]; then
   [ "$mode" = mode-inplace ] && exit 1
   echo "in-place switch failed: restarting the session in mode $1"
 fi
+# A fork (/model, /mode … and /resume) of a session that was last in a worktree or
+# another directory: start in it, or tell the fork where it was.
+follow_cwd() {
+  # If the old session was last in a worktree, start the fork in it. Letting
+  # the new session call EnterWorktree instead asks for approval in the
+  # terminal only (never via Telegram) when the worktree belongs to another
+  # repo than CLAUDE_TG_CWD ("permission-root relocation"), and an allow
+  # rule doesn't cover that, so the session silently hung.
+  wt=$(tail -n 200 "$HOME"/.claude/projects/*/"$src_session".jsonl 2>/dev/null \
+       | grep -o '"cwd":"[^"]*"' | tail -1 | cut -d'"' -f4)
+  # claude-tg-mcp prepare: trust, MCP servers from CLAUDE_TG_WORKTREE_MCP,
+  # .mcp.json off (see there); exits 1 if it isn't a worktree of your own.
+  if [[ "$wt" == */.claude/worktrees/* ]] && [ -d "$wt" ]; then
+    prep=$(claude-tg-mcp prepare "$wt"); rc=$?
+    if [ "$rc" = 0 ]; then
+      start_dir="$wt"
+      extra+=(--settings "$(head -1 <<<"$prep")")
+      prompt="$prompt This session starts in the worktree $wt you were working in: do not call EnterWorktree."
+      lacks=$(sed -n 2p <<<"$prep")
+      [ -n "$lacks" ] && prompt="$prompt MCP servers not loaded in this worktree session: ${lacks//,/, }. If you need one, ask the user to send /mcp in Telegram (a command of the Telegram plugin, not the /mcp of Claude Code) and then /reload."
+    else
+      # Can't start in it (repo not trusted, rc 3, or not a worktree of a
+      # repo inside CLAUDE_TG_CWD, rc 1). Don't let the fork call
+      # EnterWorktree: for a worktree of another repo that asks for approval
+      # in the terminal only, so the session hung after /mode. A cd needs no
+      # approval and creates no trust.
+      prompt="$prompt This session starts in $start_dir, but you were working in the worktree $wt: cd there (Bash) and keep working in it, or use absolute paths. Do not call EnterWorktree: its approval prompt shows only in the terminal, so the session would hang."
+      echo "worktree $wt not prepared (rc $rc${prep:+, untrusted repo $prep}): fork told to cd there"
+    fi
+  elif [ -n "$wt" ] && [ "$wt" != "$start_dir" ] && [ -d "$wt" ]; then
+    # Any other directory the old session had cd'd into: the fork starts in
+    # CLAUDE_TG_CWD (it keeps that project's memory and settings), so tell it,
+    # or relative paths from before the switch silently stop resolving.
+    prompt="$prompt This session starts in $start_dir, but you were last working in $wt: cd back there (or use absolute paths) before running anything with a relative path."
+  fi
+  # A background session gets a new job directory, so $CLAUDE_JOB_DIR changed.
+  old_job="$HOME/.claude/jobs/${src_session:0:8}"
+  [ -d "$old_job" ] \
+    && prompt="$prompt \$CLAUDE_JOB_DIR now points to this session's own job directory; files you made earlier in it are still in $old_job."
+}
+
+src_session=""
 case "$mode" in
   clear)
     extra=()
@@ -85,47 +127,13 @@ case "$mode" in
       reload) what="Session reloaded via /reload (MCP servers, settings and plugins reloaded)" ;;
     esac
     prompt="$what in Telegram (conversation resumed). Confirm briefly to the user with the Telegram reply tool and carry on where you were; do not restart again."
-    # If the old session was last in a worktree, start the fork in it. Letting
-    # the new session call EnterWorktree instead asks for approval in the
-    # terminal only (never via Telegram) when the worktree belongs to another
-    # repo than CLAUDE_TG_CWD ("permission-root relocation"), and an allow
-    # rule doesn't cover that, so the session silently hung.
-    wt=$(tail -n 200 "$HOME"/.claude/projects/*/"$old_session".jsonl 2>/dev/null \
-         | grep -o '"cwd":"[^"]*"' | tail -1 | cut -d'"' -f4)
-    # claude-tg-mcp prepare: trust, MCP servers from CLAUDE_TG_WORKTREE_MCP,
-    # .mcp.json off (see there); exits 1 if it isn't a worktree of your own.
-    if [[ "$wt" == */.claude/worktrees/* ]] && [ -d "$wt" ]; then
-      prep=$(claude-tg-mcp prepare "$wt"); rc=$?
-      if [ "$rc" = 0 ]; then
-        start_dir="$wt"
-        extra+=(--settings "$(head -1 <<<"$prep")")
-        prompt="$prompt This session starts in the worktree $wt you were working in: do not call EnterWorktree."
-        lacks=$(sed -n 2p <<<"$prep")
-        [ -n "$lacks" ] && prompt="$prompt MCP servers not loaded in this worktree session: ${lacks//,/, }. If you need one, ask the user to send /mcp in Telegram (a command of the Telegram plugin, not the /mcp of Claude Code) and then /reload."
-      else
-        # Can't start in it (repo not trusted, rc 3, or not a worktree of a
-        # repo inside CLAUDE_TG_CWD, rc 1). Don't let the fork call
-        # EnterWorktree: for a worktree of another repo that asks for approval
-        # in the terminal only, so the session hung after /mode. A cd needs no
-        # approval and creates no trust.
-        prompt="$prompt This session starts in $start_dir, but you were working in the worktree $wt: cd there (Bash) and keep working in it, or use absolute paths. Do not call EnterWorktree: its approval prompt shows only in the terminal, so the session would hang."
-        echo "worktree $wt not prepared (rc $rc${prep:+, untrusted repo $prep}): fork told to cd there"
-      fi
-    elif [ -n "$wt" ] && [ "$wt" != "$start_dir" ] && [ -d "$wt" ]; then
-      # Any other directory the old session had cd'd into: the fork starts in
-      # CLAUDE_TG_CWD (it keeps that project's memory and settings), so tell it,
-      # or relative paths from before the switch silently stop resolving.
-      prompt="$prompt This session starts in $start_dir, but you were last working in $wt: cd back there (or use absolute paths) before running anything with a relative path."
-    fi
-    # A background session gets a new job directory, so $CLAUDE_JOB_DIR changed.
-    old_job="$HOME/.claude/jobs/$old_id"
-    [ -n "$old_id" ] && [ -d "$old_job" ] \
-      && prompt="$prompt \$CLAUDE_JOB_DIR now points to this session's own job directory; files you made earlier in it are still in $old_job."
+    src_session="$old_session"
     ;;
   resume)
     [[ "$1" =~ ^[0-9a-f-]{36}$ ]] || { tg-send "Invalid session id."; exit 1; }
     ls "$HOME"/.claude/projects/*/"$1".jsonl >/dev/null 2>&1 || { tg-send "Session $1 not found."; exit 1; }
     extra=(--resume "$1" --fork-session)
+    src_session="$1"
     prompt="This earlier conversation was resumed via /resume in Telegram and is now the Telegram session. Summarise in one short Telegram message (reply tool) what it was about and where we left off, then wait for the user. Do not restart."
     # With the relay it opens next to the current session instead of replacing it.
     if [ -S "$TG_DIR/relay.sock" ]; then
@@ -166,6 +174,7 @@ case "$mode" in
     ;;
   *) echo "usage: $0 clear [prompt] | model <model> | mode <mode> | effort <level> | reload | resume <session-id> | import <file> <title> | new <model> [prompt] | close"; exit 2 ;;
 esac
+[ -n "$src_session" ] && follow_cwd
 
 stop_old() {
   # The conversation is kept; `claude attach <id>` or /resume brings it back.

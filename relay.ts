@@ -100,6 +100,10 @@ const BOT_PID = join(STATE_DIR, 'bot.pid')
 const HANDOVER = join(STATE_DIR, 'relay-handover')
 const STATE_FILE = join(STATE_DIR, 'relay-state.json')
 const NAMES_FILE = join(STATE_DIR, 'session-names.json')
+// Sessions that went away without /close (the daemon retires idle ones when memory runs low):
+// listed with 💤 under /sessions for a week, a tap resumes the conversation (TELEGRAM_RESUME_CMD).
+const SLEEPING_FILE = join(STATE_DIR, 'relay-sleeping.json')
+const SLEEPING_MS = 7 * 24 * 3600_000
 const HANDOVER_MS = 120_000
 const RESTART_FILE = join(STATE_DIR, 'relay-restart.json')
 const RESTART_MS = 30_000
@@ -310,6 +314,7 @@ async function runRelay(): Promise<void> {
   const PIN_CMD = process.env.TELEGRAM_PIN_CMD
   const PROGRESS = !!process.env.TELEGRAM_PROGRESS_CMD // handled by server.ts
   const RECAP_CMD = process.env.TELEGRAM_RECAP_CMD
+  const RESUME_CMD = process.env.TELEGRAM_RESUME_CMD
   const LOGIN_CMD = process.env.TELEGRAM_LOGIN_CMD
   const REPLY_SWITCHES = process.env.TELEGRAM_REPLY_SWITCHES === '1'
   const LOGIN_MS = 10 * 60_000
@@ -440,8 +445,26 @@ async function runRelay(): Promise<void> {
     }
   }
   const statusText = (c: Client) => (c.status === 'busy' ? 'busy' : c.status === 'idle' ? 'idle' : c.status)
-  const notify = (text: string) => {
-    for (const chat of ownerChats()) void api.sendMessage(chat, text).catch(e => log(`notify failed: ${e}`))
+  const notify = (text: string, other?: Parameters<Api['sendMessage']>[2]) => {
+    for (const chat of ownerChats()) void api.sendMessage(chat, text, other).catch(e => log(`notify failed: ${e}`))
+  }
+
+  // name: set with /name or automatically, carried over on resume; title: what the list shows.
+  type Sleeper = { name: string, title: string, at: number }
+  const loadSleeping = (): Record<string, Sleeper> => {
+    try {
+      const all: Record<string, Sleeper> = JSON.parse(readFileSync(SLEEPING_FILE, 'utf8'))
+      return Object.fromEntries(Object.entries(all).filter(([, z]) => Date.now() - z.at < SLEEPING_MS))
+    } catch {
+      return {}
+    }
+  }
+  const saveSleeping = (all: Record<string, Sleeper>) => {
+    try {
+      writeFileSync(SLEEPING_FILE, JSON.stringify(all, null, 1))
+    } catch (e) {
+      log(`saving sleeping sessions failed: ${e}`)
+    }
   }
 
   // relay-state.json mirrors this for scripts that send to Telegram directly.
@@ -565,7 +588,8 @@ async function runRelay(): Promise<void> {
   // ---- relay commands --------------------------------------------------
 
   const sessionsList = async (chat: string) => {
-    if (clients.length === 0) {
+    const sleeping = Object.entries(loadSleeping()).sort((a, b) => b[1].at - a[1].at)
+    if (clients.length === 0 && sleeping.length === 0) {
       await api.sendMessage(chat, 'No sessions open. Start one with /new.').catch(() => {})
       return
     }
@@ -582,8 +606,9 @@ async function runRelay(): Promise<void> {
       ...(RECAP_CMD ? [{ text: '📝', callback_data: `relay:recap:${c.pid}` }] : []),
       { text: '✕', callback_data: `relay:ask:${c.pid}` },
     ]])
+    for (const [id, z] of sleeping) rows.push([{ text: `💤 ${z.title}`, callback_data: `relay:wake:${id}` }])
     if (NEW_CMD) rows.push([{ text: '+ New session', callback_data: 'relay:newmenu' }])
-    await api.sendMessage(chat, `Sessions (● = active). Tap to switch${PROGRESS ? ', 📈 to follow' : ''}${RECAP_CMD ? ', 📝 for a recap' : ''}, ✕ to close:`, {
+    await api.sendMessage(chat, `Sessions (● = active). Tap to switch${PROGRESS ? ', 📈 to follow' : ''}${RECAP_CMD ? ', 📝 for a recap' : ''}, ✕ to close${sleeping.length ? ', 💤 to resume a session that went to sleep' : ''}:`, {
       reply_markup: { inline_keyboard: rows },
     }).catch(e => log(`sessions failed: ${e}`))
   }
@@ -1102,6 +1127,22 @@ async function runRelay(): Promise<void> {
         await answer()
         await edit('Cancelled.')
         break
+      case 'wake': {
+        const all = loadSleeping()
+        const z = Object.hasOwn(all, arg) ? all[arg] : undefined
+        if (!z || !RESUME_CMD) {
+          await answer(z ? 'Not configured (TELEGRAM_RESUME_CMD).' : 'Already resumed, or older than a week: see /resume.')
+          break
+        }
+        delete all[arg]
+        saveSleeping(all)
+        // The resumed fork gets a new conversation id: hand it the name on connect, like /new #name.
+        expectReady.push({ model: '', until: Date.now() + READY_MS, name: z.name || undefined, announce: false, updates: [] })
+        await answer(`Resuming ${z.title}…`)
+        if (msgId && q.message && !('text' in q.message && q.message.text?.startsWith('Sessions'))) await edit(`▶ Resuming ${z.title}…`)
+        void runWith(RESUME_CMD, [arg], active?.pid, true)
+        break
+      }
       case 'newmenu':
         await answer()
         await newMenu(chat, '')
@@ -1419,8 +1460,19 @@ async function runRelay(): Promise<void> {
       )
       if (c.closing || !c.sessionId) return tell()
       const id = c.sessionId
+      const sleep = () => {
+        if (!RESUME_CMD) return tell()
+        const all = loadSleeping()
+        all[id] = { name: c.name, title: c.name || (c.model ? shortModel(c.model) : `session ${c.slot}`), at: Date.now() }
+        saveSleeping(all)
+        notify(
+          `💤 Session ${label(c)} went to sleep (closed without /close, e.g. low memory). Tap to resume it, or find it later under /sessions. ` +
+          (active ? `Now talking to ${label(active)}.` : 'No sessions open.'),
+          { reply_markup: { inline_keyboard: [[{ text: `▶ Resume ${all[id].title}`, callback_data: `relay:wake:${id}` }]] } },
+        )
+      }
       if (gone.has(id)) clearTimeout(gone.get(id)!.timer)
-      gone.set(id, { slot: c.slot, wasActive, timer: setTimeout(() => { gone.delete(id); tell() }, GRACE_MS) })
+      gone.set(id, { slot: c.slot, wasActive, timer: setTimeout(() => { gone.delete(id); sleep() }, GRACE_MS) })
     })
   })
   server.on('error', err => {
