@@ -75,6 +75,9 @@ that was in a worktree is started in that worktree directly (`claude-tg-mcp
 prepare`: trusted, the repo's `.mcp.json` turned off). Your MCP servers from
 `claude mcp add` don't come along by default: only the ones in
 `CLAUDE_TG_WORKTREE_MCP`, and `/mcp` adds another one (then `/reload`).
+A session that enters such a worktree itself would still hit that prompt; the
+`claude-tg-worktree-guard` hook answers it with "cd into the repository first"
+so it can't hang (see [scripts/README.md](../scripts/README.md), step 7).
 
 Permission prompts also get a **♾ Always allow** button. The channel protocol
 only carries "allow once" and "deny", so the plugin saves the rule itself: it

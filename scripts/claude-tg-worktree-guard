@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""PermissionRequest hook for EnterWorktree: never let the prompt hang.
+
+With EnterWorktree in permissions.allow (claude-tg-allow-worktree), Claude Code
+still asks "permission-root relocation … a model-supplied worktree outside
+.claude/worktrees/" when the session's directory isn't in the worktree's
+repository. That prompt only shows in the terminal, so a Telegram session waits
+for an answer nobody gives. Answering Yes doesn't help either: the call then
+fails with "the current directory is not in a git repository".
+
+So this hook denies that prompt at once and tells the session to cd into the
+repository first; the retry from there gets no prompt. It never allows anything.
+"""
+import json, subprocess, sys
+from pathlib import Path
+
+
+def repo_root(path):
+    """Main checkout of the repository the worktree at path belongs to, or None."""
+    try:
+        common = subprocess.run(["git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                capture_output=True, text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return str(Path(common).parent) if common.endswith("/.git") else None
+
+
+ev = json.load(sys.stdin)
+path = (ev.get("tool_input") or {}).get("path")
+if ev.get("tool_name") != "EnterWorktree":
+    sys.exit(0)  # no decision: the normal prompt (and its Telegram relay) applies
+root = repo_root(path) if path else None
+if root:
+    msg = (f"Not entered: this session's directory is not in that worktree's repository, which needs a prompt "
+           f"nobody can answer here. Run `cd {root}` with Bash first, then call EnterWorktree again with the same path.")
+else:
+    msg = ("Not entered: this needs a terminal prompt nobody can answer here. If you passed `path`, run `cd` with Bash "
+           "into that worktree's main repository first and call EnterWorktree again; otherwise tell the user.")
+print(json.dumps({"hookSpecificOutput": {"hookEventName": "PermissionRequest",
+                                         "decision": {"behavior": "deny", "message": msg}}}))

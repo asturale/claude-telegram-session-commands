@@ -50,6 +50,18 @@ liking.
    worktree hangs silently until you `/stop` or `/reload` it. The script adds
    both to `permissions.allow` in `~/.claude/settings.json` (idempotent).
    Running sessions pick it up without a restart.
+   That rule doesn't cover the extra "permission-root relocation" prompt
+   Claude Code shows when the session isn't in the worktree's repository
+   (and saying Yes there only gets "not in a git repository"). Add the
+   `claude-tg-worktree-guard` hook for that: it denies the prompt at once and
+   tells the session to `cd` into the repository first, so the retry needs no
+   prompt. It never allows anything. In `~/.claude/settings.json`:
+   ```json
+   "hooks": { "PermissionRequest": [
+     { "matcher": "EnterWorktree", "hooks": [{ "type": "command", "command": "/home/you/.local/bin/claude-tg-worktree-guard", "timeout": 10 }] }
+   ] }
+   ```
+   Self-check: `python3 scripts/test-claude-tg-worktree-guard.py`.
 
 The first start of Claude Code in the working directory may ask whether you
 trust the folder. Run `claude` there once by hand and accept, or the unattended
@@ -103,6 +115,7 @@ For a machine nobody logs in to, use a long-lived token: run
 | `claude-tg-statusline` | status line | Shows the plan limits and stores them for the usage guard and `/usage`, also with a long-lived token |
 | `claude-tg-force` | `/force` | Takes the session out of the usage guard and resumes it if it was paused |
 | `claude-tg-overrule` | `PermissionDenied` + `PreToolUse` hooks | "Do it anyway" button when auto mode denies a call (see below) |
+| `claude-tg-worktree-guard` | `PermissionRequest` hook | Turns the terminal-only worktree relocation prompt into an instant "cd there first" (install step 7) |
 | `tg-send` | side sessions, errors | Sends a message to you through the Bot API |
 | `claude-tg-common.sh` | the bash scripts | Settings, `PATH` and the token |
 
@@ -227,7 +240,7 @@ tickets. Self-check of the hook side: `python3 scripts/test-claude-tg-overrule.p
 - Not every prompt reaches Telegram. Tool permission prompts do (Allow/Deny
   buttons), but the one for `EnterWorktree`/`ExitWorktree` only shows in the
   terminal. The session then looks busy and says nothing. Install step 7
-  avoids it; for anything else that hangs, `claude attach <id>` shows what it
+  (the allow rule plus `claude-tg-worktree-guard`) avoids it; for anything else that hangs, `claude attach <id>` shows what it
   waits for.
 - Don't edit `claude-tg-session` while it runs: bash reads scripts as it goes.
 - After a restart through `/model`, `/reload` and so on, the new session sees
