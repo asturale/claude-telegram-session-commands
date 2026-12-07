@@ -1,0 +1,161 @@
+// E2E test for tabs (TELEGRAM_TOPICS=1): a topic per session, typing in a tab reaches that session,
+// the relay answers in the tab it was asked in, a fork keeps the tab, /close removes it, a session
+// that goes to sleep keeps it (marked 💤). Older sessions (no `topics` in hello) get no tab.
+// A mock Bot API and fake sessions on relay.sock, in a temporary state dir (never touches a real bot).
+// Takes about 25 s (one grace period). Usage: bun run tests/relay-tabs.ts "$PWD/relay.ts"
+import { spawn } from 'child_process'
+import { createHash } from 'crypto'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'fs'
+import { createConnection } from 'net'
+import { tmpdir } from 'os'
+import { join } from 'path'
+
+const RELAY = process.argv[2]
+const VERSION = createHash('sha256').update(readFileSync(RELAY)).digest('hex').slice(0, 12)
+const dir = mkdtempSync(join(tmpdir(), 'tabs-'))
+writeFileSync(join(dir, 'access.json'), JSON.stringify({ dmPolicy: 'allowlist', allowFrom: ['111'] }))
+
+const calls: { method: string, body: any }[] = []
+const queue: any[] = []
+let nextId = 5000, updId = 1, nextTopic = 100
+const server = Bun.serve({
+  port: 0,
+  async fetch(req) {
+    const method = new URL(req.url).pathname.split('/').pop()!
+    const body = req.method === 'POST' ? await req.json().catch(() => ({})) : {}
+    calls.push({ method, body })
+    if (method === 'getUpdates') {
+      for (let i = 0; i < 20 && !queue.length; i++) await Bun.sleep(50)
+      return Response.json({ ok: true, result: queue.splice(0).map(u => ({ update_id: updId++, ...u })) })
+    }
+    if (method === 'getMe') return Response.json({ ok: true, result: { id: 1, is_bot: true, first_name: 'Bot', username: 'test_bot' } })
+    if (method === 'createForumTopic') {
+      return Response.json({ ok: true, result: { message_thread_id: nextTopic++, name: body.name, icon_color: 0 } })
+    }
+    if (method === 'sendMessage') {
+      return Response.json({ ok: true, result: { message_id: nextId++, date: 0, chat: { id: Number(body.chat_id), type: 'private' }, text: body.text } })
+    }
+    return Response.json({ ok: true, result: true })
+  },
+})
+
+const env: Record<string, string> = {
+  PATH: process.env.PATH!, HOME: process.env.HOME!,
+  TELEGRAM_STATE_DIR: dir, TELEGRAM_BOT_TOKEN: 'test', TELEGRAM_API_ROOT: `http://127.0.0.1:${server.port}`,
+  TELEGRAM_CLOSE_CMD: '/bin/true', TELEGRAM_RESUME_CMD: '/bin/true', TELEGRAM_TOPICS: '1', TELEGRAM_SESSION_DOTS: '0',
+}
+const relay = spawn(process.execPath, [RELAY], { env, cwd: dir, stdio: ['ignore', 'inherit', 'inherit'] })
+
+type Fake = { sock: ReturnType<typeof createConnection>, got: string[], topic: number }
+const procs: ReturnType<typeof spawn>[] = []
+const connect = (sessionId: string, topics = true) => new Promise<Fake & { pid: number }>(resolve => {
+  const proc = spawn('sleep', ['120'])
+  procs.push(proc)
+  const sock = createConnection(join(dir, 'relay.sock'))
+  const f = { sock, got: [] as string[], topic: 0, pid: proc.pid! }
+  let buf = ''
+  sock.on('data', d => {
+    buf += d
+    for (let n; (n = buf.indexOf('\n')) >= 0; buf = buf.slice(n + 1)) {
+      const m = JSON.parse(buf.slice(0, n))
+      if (m.t === 'update' && m.update.message?.text) f.got.push(m.update.message.text)
+      if (m.t === 'state') f.topic = Number(m.topic) || 0
+    }
+  })
+  sock.on('connect', () => {
+    sock.write(JSON.stringify({ t: 'hello', pid: proc.pid, version: VERSION, sessionId, closeCheck: true, ...(topics ? { topics: true } : {}) }) + '\n')
+    resolve(f)
+  })
+})
+
+let failed = 0
+const check = (name: string, ok: boolean, info?: unknown) => {
+  console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${ok ? '' : ' ' + JSON.stringify(info)}`)
+  if (!ok) failed++
+}
+const wait = async (cond: () => boolean, ms = 4000) => {
+  for (let t = 0; t < ms && !cond(); t += 50) await Bun.sleep(50)
+  return cond()
+}
+const chat = { id: 111, type: 'private' }
+const from = { id: 111, is_bot: false, first_name: 'K' }
+const bot = { id: 1, is_bot: true, first_name: 'Bot' }
+let mid = 10
+const say = (text: string, topic?: number) => queue.push({ message: {
+  message_id: mid++, date: 0, chat, from, text, ...(topic ? { message_thread_id: topic, is_topic_message: true } : {}),
+  ...(text.startsWith('/') ? { entities: [{ type: 'bot_command', offset: 0, length: text.split(' ')[0].length }] } : {}),
+} })
+const of = (m: string) => calls.filter(c => c.method === m)
+const topicsFile = () => existsSync(join(dir, 'relay-topics.json')) ? JSON.parse(readFileSync(join(dir, 'relay-topics.json'), 'utf8')) : {}
+const sleepFile = () => existsSync(join(dir, 'relay-sleeping.json')) ? JSON.parse(readFileSync(join(dir, 'relay-sleeping.json'), 'utf8')) : {}
+
+try {
+  await wait(() => existsSync(join(dir, 'relay.pid')))
+  await Bun.sleep(300)
+  check('tab mode turned on, with the sidebar', of('setMySettings').some(c => c.body.has_topics_enabled === true && c.body.has_topic_sidebar === true && c.body.allows_users_to_create_topics === false), of('setMySettings'))
+
+  // 1. Each session that can use one gets a tab; an older one doesn't.
+  const a = await connect('aaaa')
+  const b = await connect('bbbb')
+  const old = await connect('cccc', false)
+  await wait(() => a.topic > 0 && b.topic > 0)
+  check('A and B got a tab', a.topic > 0 && b.topic > 0 && a.topic !== b.topic, { a: a.topic, b: b.topic })
+  check('older session: no tab', old.topic === 0 && of('createForumTopic').length === 2, of('createForumTopic'))
+  check('tab named after the session', of('createForumTopic').some(c => c.body.name === '1') && of('createForumTopic').some(c => c.body.name === '2'), of('createForumTopic'))
+  check('tabs saved', topicsFile().aaaa === a.topic && topicsFile().bbbb === b.topic, topicsFile())
+
+  // 2. The active one is the newest (old, 3); typing in A's tab reaches A only.
+  say('hello A', a.topic)
+  await wait(() => a.got.includes('hello A'))
+  check('message in A\'s tab reaches A', a.got.includes('hello A') && !b.got.includes('hello A') && !old.got.includes('hello A'), { a: a.got, b: b.got, old: old.got })
+  say('no tab: to the active one')
+  await wait(() => a.got.length > 1 || b.got.length > 0 || old.got.length > 0)
+  check('message in the general chat goes to the session last talked to (A)', a.got.includes('no tab: to the active one'), { a: a.got, old: old.got })
+
+  // 3. The relay answers in the tab it was asked in.
+  say('/sessions', b.topic)
+  await wait(() => of('sendMessage').some(c => String(c.body.text).includes('● = active')), 12000)
+  const list = of('sendMessage').find(c => String(c.body.text).includes('● = active'))
+  check('/sessions in B\'s tab answered there', list?.body.message_thread_id === b.topic, list?.body)
+  const btn = (list?.body.reply_markup?.inline_keyboard ?? []).flat().find((x: any) => x.url)
+  check('list buttons open the tabs', !!btn && /^https:\/\/t\.me\/test_bot\/\d+$/.test(btn.url), list?.body.reply_markup)
+
+  // 4. A fork (/model …) keeps the tab under its new conversation id.
+  writeFileSync(join(dir, 'relay-handover'), JSON.stringify({ from: a.pid }))
+  const a2 = await connect('aaaa-fork')
+  await wait(() => a2.topic > 0)
+  check('fork has A\'s tab', a2.topic === a.topic && of('createForumTopic').length === 2, { a2: a2.topic, made: of('createForumTopic').length })
+  check('tab moved to the new id', topicsFile()['aaaa-fork'] === a.topic && !topicsFile().aaaa, topicsFile())
+  a.sock.destroy()
+  await Bun.sleep(500)
+  check('replaced session does not remove the tab', of('deleteForumTopic').length === 0, of('deleteForumTopic'))
+  say('after the fork', a.topic)
+  await wait(() => a2.got.includes('after the fork'))
+  check('tab now reaches the fork', a2.got.includes('after the fork'), a2.got)
+
+  // 5. /close removes the tab.
+  queue.push({ callback_query: { id: 'c1', from, chat_instance: 'x', data: `relay:close:${b.pid}`, message: { message_id: 4000, date: 0, chat, from: bot, text: 'Close?' } } })
+  await wait(() => of('answerCallbackQuery').some(c => c.body.callback_query_id === 'c1'))
+  b.sock.destroy()
+  await wait(() => of('deleteForumTopic').length > 0)
+  check('closed session\'s tab removed', of('deleteForumTopic').some(c => c.body.message_thread_id === b.topic), of('deleteForumTopic'))
+  check('and forgotten', !topicsFile().bbbb, topicsFile())
+
+  // 6. Gone without /close: asleep, the tab stays (renamed 💤); typing there offers to resume.
+  const t = a2.topic
+  a2.sock.destroy()
+  await wait(() => !!sleepFile()['aaaa-fork'], 20000)
+  check('sleeper keeps its tab', sleepFile()['aaaa-fork']?.topic === t, sleepFile())
+  await wait(() => of('editForumTopic').some(c => String(c.body.name).startsWith('💤')))
+  check('tab marked 💤', of('editForumTopic').some(c => c.body.message_thread_id === t && String(c.body.name).startsWith('💤')), of('editForumTopic'))
+  check('tab not removed', !of('deleteForumTopic').some(c => c.body.message_thread_id === t))
+  say('are you there?', t)
+  await wait(() => of('sendMessage').some(c => String(c.body.text).includes('is asleep')))
+  const asleep = of('sendMessage').find(c => String(c.body.text).includes('is asleep'))
+  check('asleep tab offers resume, in that tab', asleep?.body.message_thread_id === t && asleep?.body.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data === 'relay:wake:aaaa-fork', asleep?.body)
+  check('nothing delivered elsewhere', !old.got.includes('are you there?'), old.got)
+} finally {
+  relay.kill(); procs.forEach(p => p.kill()); server.stop(true)
+  console.log(failed ? `${failed} FAILED` : 'ALL PASS')
+  process.exit(failed ? 1 : 0)
+}

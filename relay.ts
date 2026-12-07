@@ -53,6 +53,10 @@
  *                      pseudo-terminal: its sign-in link goes to the chat, the
  *                      code you send back (as a reply) is typed in
  * Sessions get a fixed coloured dot per number (TELEGRAM_SESSION_DOTS=0: none).
+ * With TELEGRAM_TOPICS=1 every session that supports it (hello `topics`) gets a
+ * tab (a topic in the private chat) of its own: messages typed there go to it,
+ * it sends into it, a fork keeps it, /close deletes it, a sleeper keeps it.
+ * TELEGRAM_TOPICS=0 turns topic mode off for the bot again.
  * Names are kept per conversation in session-names.json, so scripts (such as a
  * /resume picker) can show them too, and carry over to a session's replacement.
  * With TELEGRAM_AUTO_NEW=1, closing the last session through /close or ✕ opens
@@ -90,8 +94,9 @@
  * CLAUDE_TG_NEW_PERM=plan); no other mode is accepted.
  */
 
-import { Api, type Bot } from 'grammy'
+import { Api, GrammyError, type Bot } from 'grammy'
 import type { Update } from 'grammy/types'
+import { AsyncLocalStorage } from 'async_hooks'
 import { createHash } from 'crypto'
 import { execFile, spawn } from 'child_process'
 import { readFileSync, writeFileSync, rmSync, openSync, readSync, closeSync, statSync } from 'fs'
@@ -116,6 +121,7 @@ const HANDOVER_MS = 120_000
 const RESTART_FILE = join(STATE_DIR, 'relay-restart.json')
 const RESTART_MS = 30_000
 const OVERVIEW_FILE = join(STATE_DIR, 'relay-overview.json') // the pinned /sessions message
+const TOPICS_FILE = join(STATE_DIR, 'relay-topics.json') // session id → its tab (topic)
 const OVERVIEW_MS = 60_000 // how often the pinned list is brought up to date
 const QUIET_MS = 3 * 24 * 3600_000 // idle this long, and not waiting or done: "quiet"
 const RELAY_PATH = import.meta.path
@@ -186,7 +192,7 @@ export function startRelayClient(o: {
     ...(process.env.TELEGRAM_LOGIN_CMD ? [{ command: 'login', description: 'Sign Claude Code in again', help: '/login — sign Claude Code in again (link, then send the code back)' }] : []),
   )
 
-  let state = { label: '', active: true, multi: false }
+  let state = { label: '', active: true, multi: false, topic: 0 }
   let sock: Socket | null = null
   let lastSpawn = 0
 
@@ -194,11 +200,17 @@ export function startRelayClient(o: {
   // find their way back to this session.
   bot.api.config.use(async (prev, method, payload, signal) => {
     const p = payload as Msg
+    // With a tab (topic) of its own, everything this session sends to a private chat goes there,
+    // and needs no label: the tab says where it comes from.
+    if (state.topic && (method.startsWith('send') || method === 'copyMessage' || method === 'forwardMessage') &&
+      Number(p.chat_id) > 0 && p.message_thread_id == null) {
+      payload = { ...payload, message_thread_id: state.topic }
+    }
     // A message from a session that isn't active gets a "↩ Reply to <label>"
     // button, which also says where it comes from; the text stays clean, so it
     // can be copied as is. Only when the message has buttons of its own does
     // the label go in front of the text instead.
-    if (state.multi && !state.active && (method === 'sendMessage' || method === 'editMessageText') && typeof p.text === 'string') {
+    if (!state.topic && state.multi && !state.active && (method === 'sendMessage' || method === 'editMessageText') && typeof p.text === 'string') {
       const tag = p.parse_mode === 'MarkdownV2'
         ? `\\[${state.label.replace(/[_*[\]()~`>#+\-=|{}.!\\]/g, '\\$&')}\\] `
         : `[${state.label}] `
@@ -224,14 +236,14 @@ export function startRelayClient(o: {
     const s = createConnection(SOCK)
     s.on('connect', () => {
       sock = s
-      writeLine(s, { t: 'hello', pid: process.pid, version: VERSION, sessionId: process.env.CLAUDE_CODE_SESSION_ID ?? '', closeCheck: true })
+      writeLine(s, { t: 'hello', pid: process.pid, version: VERSION, sessionId: process.env.CLAUDE_CODE_SESSION_ID ?? '', closeCheck: true, topics: true })
       log('connected to relay')
     })
     onLines(s, msg => {
       if (msg.t === 'update') {
         bot.handleUpdate(msg.update as Update).catch(err => log(`handler error: ${err}`))
       } else if (msg.t === 'state') {
-        state = { label: msg.label, active: msg.active, multi: msg.multi }
+        state = { label: msg.label, active: msg.active, multi: msg.multi, topic: Number(msg.topic) || 0 }
       }
     })
     s.on('error', err => {
@@ -308,6 +320,10 @@ type Client = {
   state: string // TELEGRAM_SESSION_STATE_CMD: waiting, done, open or ''
   note: string
   at: number // last change of its conversation, ms (0: unknown)
+  topics: boolean // its server.ts sends into its own tab (TELEGRAM_TOPICS)
+  topic: number // that tab's message_thread_id (0: none yet)
+  topicName: string // the tab's name as last set
+  topicPending: boolean
   replaced: boolean
   closing: boolean
   closeCheck: boolean // its server.ts has the close_check tool
@@ -335,6 +351,7 @@ async function runRelay(): Promise<void> {
   const CLOSE_CMD = process.env.TELEGRAM_CLOSE_CMD
   const INFO_CMD = process.env.TELEGRAM_SESSION_INFO_CMD
   const STATE_CMD = process.env.TELEGRAM_SESSION_STATE_CMD
+  const TOPICS = process.env.TELEGRAM_TOPICS === '1'
   const PIN_CMD = process.env.TELEGRAM_PIN_CMD
   const PROGRESS = !!process.env.TELEGRAM_PROGRESS_CMD // handled by server.ts
   const RECAP_CMD = process.env.TELEGRAM_RECAP_CMD
@@ -366,7 +383,7 @@ async function runRelay(): Promise<void> {
   // Sessions /new is opening: named on connect, announced if they have nothing
   // to do, handed `updates` (the prompt, and all that was sent after /new while
   // the session was starting) once they're there.
-  type Opening = { model: string, until: number, name?: string, announce: boolean, updates: Update[] }
+  type Opening = { model: string, until: number, name?: string, topic?: number, announce: boolean, updates: Update[] }
   let expectReady: Opening[] = []
   // The session the last /new is opening: messages go there, not to the active
   // one, until it connects or the user switches.
@@ -473,7 +490,7 @@ async function runRelay(): Promise<void> {
   }
 
   // name: set with /name or automatically, carried over on resume; title: what the list shows.
-  type Sleeper = { name: string, title: string, at: number }
+  type Sleeper = { name: string, title: string, at: number, topic?: number }
   const loadSleeping = (): Record<string, Sleeper> => {
     try {
       const all: Record<string, Sleeper> = JSON.parse(readFileSync(SLEEPING_FILE, 'utf8'))
@@ -493,7 +510,7 @@ async function runRelay(): Promise<void> {
   // relay-state.json mirrors this for scripts that send to Telegram directly.
   const pushState = () => {
     const multi = clients.length > 1
-    for (const c of clients) writeLine(c.sock, { t: 'state', label: label(c), active: c === active, multi })
+    for (const c of clients) writeLine(c.sock, { t: 'state', label: label(c), active: c === active, multi, topic: TOPICS ? c.topic : 0 })
     try {
       writeFileSync(STATE_FILE, JSON.stringify({
         multi,
@@ -504,6 +521,7 @@ async function runRelay(): Promise<void> {
       }))
     } catch {}
     scheduleOverview()
+    for (const c of clients) void syncTopic(c)
   }
 
   const setActive = (c: Client | null) => {
@@ -539,7 +557,7 @@ async function runRelay(): Promise<void> {
   // The /sessions message, and what the pinned one is edited to.
   const renderSessions = () => {
     const sleeping = Object.entries(loadSleeping()).sort((a, b) => b[1].at - a[1].at)
-    const rows: { text: string, callback_data: string }[][] = []
+    const rows: ({ text: string, callback_data: string } | { text: string, url: string })[][] = []
     if (clients.length === 0 && sleeping.length === 0) {
       if (NEW_CMD) rows.push([{ text: '+ New session', callback_data: 'relay:newmenu' }])
       return { text: 'No sessions open. Start one with /new.', other: { reply_markup: { inline_keyboard: rows } } }
@@ -569,10 +587,11 @@ async function runRelay(): Promise<void> {
     // The name gets a full-width row of its own, the actions a row below it:
     // squeezed next to three buttons, names were cut off after a few letters.
     for (const c of sorted) {
-      rows.push([{
-        text: `${c === active ? '● ' : ''}${iconOf(c)} ${label(c)}${c.name && c.model ? ` (${shortModel(c.model)})` : ''}`,
-        callback_data: `relay:use:${c.pid}`,
-      }], [
+      const text = `${c === active ? '● ' : ''}${iconOf(c)} ${label(c)}${c.name && c.model ? ` (${shortModel(c.model)})` : ''}`
+      rows.push([TOPICS && c.topic && botName
+        ? { text, url: `https://t.me/${botName}/${c.topic}` } // opens its tab
+        : { text, callback_data: `relay:use:${c.pid}` },
+      ], [
         ...(PROGRESS ? [{ text: '📈', callback_data: `relay:progress:${c.pid}` }] : []),
         ...(RECAP_CMD ? [{ text: '📝', callback_data: `relay:recap:${c.pid}` }] : []),
         { text: '✕', callback_data: `relay:ask:${c.pid}` },
@@ -618,6 +637,103 @@ async function runRelay(): Promise<void> {
     }, 2000)
   }
   let sweep: number[] = [] // the done sessions "Close all done" offered to close
+
+  // ---- tabs: a topic per session (TELEGRAM_TOPICS=1) ---------------------
+  const loadTopics = (): Record<string, number> => {
+    try {
+      return JSON.parse(readFileSync(TOPICS_FILE, 'utf8'))
+    } catch {
+      return {}
+    }
+  }
+  const saveTopic = (sessionId: string, topic: number) => {
+    if (!sessionId) return
+    const all = loadTopics()
+    if (topic) all[sessionId] = topic
+    else delete all[sessionId]
+    try {
+      writeFileSync(TOPICS_FILE, JSON.stringify(all, null, 1))
+    } catch (e) {
+      log(`saving tabs failed: ${e}`)
+    }
+  }
+  // shortcut: one owner chat holds the tabs, the first allowlisted one; more owners would need a tab each.
+  const topicChat = () => ownerChats()[0]
+  // Telegram limits how fast tabs are made and renamed: one call at a time, waiting out a 429.
+  let topicOps: Promise<unknown> = Promise.resolve()
+  const topicCall = <T>(what: string, f: () => Promise<T>): Promise<T | null> => {
+    const run = topicOps.then(async () => {
+      for (let i = 0; i < 3; i++) {
+        try {
+          return await f()
+        } catch (e) {
+          const wait = e instanceof GrammyError ? e.parameters?.retry_after : undefined
+          if (!wait) {
+            log(`${what} failed: ${e}`)
+            return null
+          }
+          await new Promise(r => setTimeout(r, wait * 1000 + 500))
+        }
+      }
+      return null
+    })
+    topicOps = run.catch(() => null)
+    return run
+  }
+  // The tab's name: the session's label after an icon for what it needs (not "busy": that changes every turn).
+  const topicName = (c: Client) => {
+    const g = groupOf(c)
+    return `${g === 'busy' || g === 'open' ? '' : `${iconOf(c)} `}${label(c)}`.slice(0, 128)
+  }
+  const syncTopic = async (c: Client) => {
+    const chat = topicChat()
+    if (!TOPICS || !c.topics || c.replaced || c.topicPending || !chat) return
+    const name = topicName(c)
+    if (c.topic) {
+      if (name === c.topicName) return
+      c.topicName = name
+      await topicCall('renaming a tab', () => api.editForumTopic(chat, c.topic, { name }))
+      return
+    }
+    c.topicPending = true
+    const t = await topicCall('making a tab', () => api.createForumTopic(chat, name))
+    c.topicPending = false
+    if (!t) return
+    if (!clients.includes(c)) {
+      void topicCall('removing a tab', () => api.deleteForumTopic(chat, t.message_thread_id))
+      return
+    }
+    c.topic = t.message_thread_id
+    c.topicName = name
+    saveTopic(c.sessionId, c.topic)
+    pushState()
+  }
+  // shortcut: a sleeper's tab outlives its 💤 entry (a week), until deleted by hand; fine for a few a week.
+  const dropTopic = (sessionId: string, topic: number | undefined) => {
+    saveTopic(sessionId, 0)
+    const chat = topicChat()
+    if (topic && chat && !clients.some(c => c.topic === topic)) {
+      void topicCall('removing a tab', () => api.deleteForumTopic(chat, topic))
+    }
+  }
+  // The tab an update was sent from, so the relay's own answers land there too.
+  const thread = new AsyncLocalStorage<number>()
+  api.config.use((prev, method, payload, signal) => {
+    const p = payload as Record<string, unknown>
+    const t = thread.getStore()
+    if (t && method.startsWith('send') && Number(p.chat_id) > 0 && p.message_thread_id == null) {
+      payload = { ...payload, message_thread_id: t }
+    }
+    return prev(method, payload, signal)
+  })
+  // TELEGRAM_TOPICS=1 turns tab mode on for the bot (with the tab list in a sidebar), =0 back off.
+  if (process.env.TELEGRAM_TOPICS === '1' || process.env.TELEGRAM_TOPICS === '0') {
+    void api.raw.setMySettings(TOPICS
+      ? { has_topics_enabled: true, has_topic_sidebar: true, allows_users_to_create_topics: false }
+      : { has_topics_enabled: false, has_topic_sidebar: false } as never).catch(e => log(`setting tab mode failed: ${e}`))
+  }
+  let botName = ''
+  if (TOPICS) void api.getMe().then(me => (botName = me.username)).catch(() => {})
 
   // Pin every open session; after `delay` ms, so one that is only reconnecting keeps its pin.
   const syncPins = (delay = 0) => {
@@ -746,6 +862,7 @@ async function runRelay(): Promise<void> {
           c.at = r.at || c.at
         } catch {}
       }
+      for (const c of clients) void syncTopic(c)
       await updateOverview()
     } finally {
       ticking = false
@@ -1335,7 +1452,7 @@ async function runRelay(): Promise<void> {
         delete all[arg]
         saveSleeping(all)
         // The resumed fork gets a new conversation id: hand it the name on connect, like /new #name.
-        expectReady.push({ model: '', until: Date.now() + READY_MS, name: z.name || undefined, announce: false, updates: [] })
+        expectReady.push({ model: '', until: Date.now() + READY_MS, name: z.name || undefined, topic: z.topic, announce: false, updates: [] })
         await answer(`Resuming ${z.title}…`)
         if (msgId && q.message && !isList(q.message)) await edit(`▶ Resuming ${z.title}…`)
         void runWith(RESUME_CMD, [arg], active?.pid, true)
@@ -1349,6 +1466,7 @@ async function runRelay(): Promise<void> {
         if (z) {
           delete all[arg]
           saveSleeping(all)
+          dropTopic(arg, z.topic)
         }
         await answer(z ? `${z.title}: off the list (still under /resume)` : 'Already gone.')
         if (z && msgId && q.message && !isList(q.message)) await edit(`✕ ${z.title}: off the list (still under /resume).`)
@@ -1435,6 +1553,20 @@ async function runRelay(): Promise<void> {
   const PERMISSION_REPLY_RE = /^\s*(y|yes|n|no)\s+([a-km-z]{5})\s*$/i
 
   const route = async (u: Update) => {
+    // Typed in a session's tab: that session is the one talked to, for commands too.
+    const tm = u.message
+    if (tm && ('forum_topic_created' in tm || 'forum_topic_edited' in tm)) return
+    const tab = TOPICS && tm?.message_thread_id ? clients.find(c => c.topic === tm.message_thread_id && !c.replaced) ?? null : null
+    if (tab && tab !== active && owner(tm!.from?.id)) setActive(tab)
+    if (TOPICS && tm?.message_thread_id && !tab && owner(tm.from?.id)) {
+      const z = Object.entries(loadSleeping()).find(([, x]) => x.topic === tm.message_thread_id)
+      if (z) {
+        await api.sendMessage(tm.chat.id, `💤 ${z[1].title} is asleep. Resume it to continue here.`, {
+          reply_markup: { inline_keyboard: [[{ text: `▶ Resume ${z[1].title}`, callback_data: `relay:wake:${z[0]}` }]] },
+        }).catch(() => {})
+        return
+      }
+    }
     if (takeForward(u)) return
     // Anything else ends the window first, so the order stays as sent.
     gather = null
@@ -1443,6 +1575,10 @@ async function runRelay(): Promise<void> {
     if (handleLoginCode(u)) return
     if (await handleOverrule(u)) return
     if (await handleCallback(u)) return
+    if (tab && owner(tm!.from?.id)) {
+      deliver(tab, u)
+      return
+    }
 
     const q = u.callback_query
     const m = u.message
@@ -1643,6 +1779,12 @@ async function runRelay(): Promise<void> {
           model: inherited?.model || took?.model || prev?.model || '', status: '', lastActive: Date.now(), state: '', note: '', at: 0, replaced: old, closing: false,
           closeCheck: msg.closeCheck === true, closeAsk: null, closeNote: '',
           nameTries: 0, nameTimer: null,
+          topics: msg.topics === true, topic: inherited?.topic || (sessionId && loadTopics()[sessionId]) || 0, topicName: '', topicPending: false,
+        }
+        // A fork (/model, /clear …) keeps the tab under its new conversation id.
+        if (inherited?.topic) {
+          saveTopic(inherited.sessionId, 0)
+          saveTopic(sessionId, inherited.topic)
         }
         clients.push(client)
         // A fork (/model, /mode …) gets a new conversation id: keep the name.
@@ -1653,6 +1795,10 @@ async function runRelay(): Promise<void> {
         const ready = !inherited && !took && !back && !old ? expectReady.shift() : undefined
         if (ready && ready === opening) opening = null
         if (ready) client.model ||= ready.model
+        if (ready?.topic && !client.topic) {
+          client.topic = ready.topic
+          saveTopic(sessionId, ready.topic)
+        }
         if (ready?.name && !client.name) {
           client.name = ready.name
           saveName(client)
@@ -1693,6 +1839,7 @@ async function runRelay(): Promise<void> {
       }
       syncPins(c.closing ? 0 : GRACE_MS)
       if (c.replaced) return
+      if (c.closing || !c.sessionId) dropTopic(c.sessionId, c.topic)
       const note = c.closing && c.closeNote ? `\n\n📌 ${c.closeNote}` : ''
       const autoNew = c.closing && !active && AUTO_NEW && !!NEW_CMD && !!DEFAULT_MODEL &&
         Date.now() - lastAutoNew > AUTO_NEW_MS
@@ -1712,8 +1859,10 @@ async function runRelay(): Promise<void> {
       const sleep = () => {
         if (!RESUME_CMD) return tell()
         const all = loadSleeping()
-        all[id] = { name: c.name, title: c.name || (c.model ? shortModel(c.model) : `session ${c.slot}`), at: Date.now() }
+        all[id] = { name: c.name, title: c.name || (c.model ? shortModel(c.model) : `session ${c.slot}`), at: Date.now(), topic: c.topic || undefined }
         saveSleeping(all)
+        const chat = topicChat()
+        if (TOPICS && c.topic && chat) void topicCall('renaming a tab', () => api.editForumTopic(chat, c.topic, { name: `💤 ${label(c)}`.slice(0, 128) }))
         notify(
           `💤 Session ${label(c)} went to sleep (closed without /close, e.g. low memory). Tap to resume it, or find it later under /sessions. ` +
           (active ? `Now talking to ${label(active)}.` : 'No sessions open.'),
@@ -1745,7 +1894,8 @@ async function runRelay(): Promise<void> {
       attempt = 0
       for (const u of updates) {
         offset = u.update_id + 1
-        await route(u).catch(err => log(`route failed: ${err}`))
+        const t = u.message?.message_thread_id ?? u.callback_query?.message?.message_thread_id ?? 0
+        await thread.run(t, () => route(u)).catch(err => log(`route failed: ${err}`))
       }
     } catch (err) {
       if (exiting) break
