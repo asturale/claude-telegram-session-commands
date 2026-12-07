@@ -249,6 +249,18 @@ Bot API itself.
   (`TELEGRAM_SESSION_DOTS=0` turns them off).
 - Permission replies (`yes abcde`) go to all sessions. Only the one that asked
   knows the code.
+- **Tabs** (`TELEGRAM_TOPICS=1`): the relay turns on topics in the private chat
+  with the bot (with the topic list in a sidebar, Bot API 10.5) and gives every
+  session a tab of its own, named after it, with ❓, ✅ or 🕸 in front when it
+  waits for you, is done or has been quiet for days. Telegram sorts the tabs by
+  their latest message. What you type in a tab goes to that session only, and
+  makes it the active one; the relay answers commands in the tab they were sent
+  in, and the `/sessions` buttons open the tabs. A fork (`/clear`, `/model`, …)
+  keeps the tab; `/close` deletes it, with its messages (the conversation stays
+  resumable); a session that goes to sleep keeps its tab, marked 💤, and typing
+  there offers to resume it. Sessions started before the update keep talking in
+  the main chat until they're reloaded. `TELEGRAM_TOPICS=0` turns topics off
+  again. Tabs are stored per conversation in `relay-topics.json`.
 - The other commands (`/stop`, `/model`, `/progress`, …) act on the active
   session. `/progress 2` and `/stop 2` act on session 2 instead, without
   switching. Their scripts get `TELEGRAM_SESSION_PID`, the server pid of that
