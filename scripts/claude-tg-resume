@@ -15,8 +15,9 @@
                                  new session (claude-tg-session import)
 
 With the relay, the other open sessions come first (● label). Then the
-conversations from the project of CLAUDE_TG_CWD (default: your home directory)
-that contain a real request; side tasks and open sessions are left out. A name
+conversations from the project of CLAUDE_TG_CWD (default: your home directory),
+plus the Telegram ones that ended in a worktree below it, that contain a real
+request; side tasks and open sessions are left out. A name
 set with /name wins; otherwise the label is a one-line summary of the topic
 (CLAUDE_TG_TITLE_MODEL, run headless and cached), or the first request until
 that summary exists. Set CLAUDE_TG_TITLE_MODEL to an empty value to turn the
@@ -227,6 +228,19 @@ def project_dir(cwd):
     """Claude Code stores transcripts per project, named after the working
     directory with every non-alphanumeric character replaced by "-"."""
     return HOME / ".claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", str(Path(cwd).resolve()))
+
+
+def transcripts(project):
+    """The project's conversations, plus the Telegram ones that ended in a worktree under it:
+    EnterWorktree moves a transcript to the worktree's own project directory."""
+    own = list(project.glob("*.jsonl"))
+    wts = [str(f) for d in project.parent.glob(project.name + "-*-claude-worktrees-*") for f in d.glob("*.jsonl")]
+    if not wts:
+        return own
+    # A real Telegram message, not a review or test run that only mentions the plugin.
+    r = subprocess.run(["grep", "-l", "-F", "-e", '<channel source=\\"plugin:telegram', "--", *wts],
+                       capture_output=True, text=True)
+    return own + [Path(f) for f in r.stdout.split("\n")[:-1]]
 
 
 def shorten(s, n=LABEL_MAX):
@@ -505,7 +519,7 @@ if sys.argv[1] == "search":
     if not words:
         sys.exit(0)
     project = project_dir(setting("CLAUDE_TG_CWD", str(HOME)))
-    files = [str(f) for f in project.glob("*.jsonl")]
+    files = [str(f) for f in transcripts(project)]
     for w in words:  # grep first: reading every transcript in Python takes far too long
         if not files:
             break
@@ -575,20 +589,21 @@ cur = json.loads(subprocess.run(["claude-tg-current"], capture_output=True, text
                                 timeout=30).stdout or "{}")
 names = load(TG / "session-names.json", {})
 relay = load(TG / "relay-state.json", {}) if (TG / "relay.sock").exists() else {}
+files = sorted(transcripts(project), key=lambda f: f.stat().st_mtime, reverse=True)
+by_id = {f.stem: f for f in files}
 open_ids = {cur.get("sessionId")}
 seen = set()
 open_rows = []  # (pid, label, transcript)
 for s in sorted(relay.get("sessions", []), key=lambda s: s.get("slot", 0)):
     open_ids.add(s.get("sessionId"))
-    f = project / f"{s.get('sessionId')}.jsonl"
-    if f.exists():
+    f = by_id.get(s.get("sessionId"))
+    if f:
         seen.add(first_prompt(f))
     if s.get("pid") == relay.get("active") or offset:  # open sessions only on the first page
         continue
-    open_rows.append((s["pid"], s.get("label", s["pid"]), f if f.exists() else None))
+    open_rows.append((s["pid"], s.get("label", s["pid"]), f))
 
 rows = []  # (transcript, first request)
-files = sorted(project.glob("*.jsonl"), key=lambda f: f.stat().st_mtime, reverse=True)
 for f in files[:400]:
     if f.stem in open_ids:
         continue
