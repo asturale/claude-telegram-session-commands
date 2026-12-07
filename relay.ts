@@ -356,6 +356,7 @@ async function runRelay(): Promise<void> {
   const INFO_CMD = process.env.TELEGRAM_SESSION_INFO_CMD
   const STATE_CMD = process.env.TELEGRAM_SESSION_STATE_CMD
   const TOPICS = process.env.TELEGRAM_TOPICS === '1'
+  const BUSY_CMD = process.env.TELEGRAM_BUSY_CMD
   const PIN_CMD = process.env.TELEGRAM_PIN_CMD
   const PROGRESS = !!process.env.TELEGRAM_PROGRESS_CMD // handled by server.ts
   const RECAP_CMD = process.env.TELEGRAM_RECAP_CMD
@@ -876,6 +877,22 @@ async function runRelay(): Promise<void> {
   }
   setTimeout(() => void tick(), 5000)
   setInterval(() => void tick(), OVERVIEW_MS)
+
+  // "typing…" in the tab of every busy session, renewed before Telegram's 5 s run out.
+  let typingRun = false
+  if (TOPICS && BUSY_CMD) setInterval(async () => {
+    const chat = topicChat()
+    if (typingRun || !chat || !clients.some(c => c.topic)) return
+    typingRun = true
+    try {
+      const busy = new Set((await runWith(BUSY_CMD, [], undefined, false, 4000)).split('\n').filter(Boolean))
+      for (const c of clients) {
+        if (c.topic && busy.has(c.sessionId)) await api.sendChatAction(chat, 'typing', { message_thread_id: c.topic }).catch(() => {})
+      }
+    } finally {
+      typingRun = false
+    }
+  }, 4500)
 
   const modelLabel = (value: string) => MODELS.find(x => x.value === value)?.label ?? value
 
