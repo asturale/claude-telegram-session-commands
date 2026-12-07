@@ -261,7 +261,10 @@ Bot API itself.
   resumable); a session that goes to sleep keeps its tab, marked 💤, and typing
   there offers to resume it. A plain message in the main chat (not a command,
   not a reply) opens a new session with that text, as `/new <text>` would; with
-  `TELEGRAM_NEW_CMD` unset it goes to the active session instead. Sessions started before the update keep talking in
+  `TELEGRAM_NEW_CMD` unset it goes to the active session instead. With
+  `TELEGRAM_BUSY_CMD` (`scripts/claude-tg-busy`: the conversation ids of busy
+  sessions, one per line) the relay keeps "typing…" going in the tab of every
+  session that is working. Sessions started before the update keep talking in
   the main chat until they're reloaded. `TELEGRAM_TOPICS=0` turns topics off
   again. Tabs are stored per conversation in `relay-topics.json`.
 - The other commands (`/stop`, `/model`, `/progress`, …) act on the active

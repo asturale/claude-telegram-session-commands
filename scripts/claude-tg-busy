@@ -1,0 +1,12 @@
+#!/usr/bin/env python3
+"""Conversation ids of the Claude sessions that are busy right now, one per
+line, for the relay (TELEGRAM_BUSY_CMD): it shows "typing…" in their tabs.
+"""
+import json, os, subprocess
+from pathlib import Path
+
+os.environ["PATH"] = f"{Path.home()}/.local/bin:" + os.environ.get("PATH", "")
+out = subprocess.run(["claude", "agents", "--json"], capture_output=True, text=True, timeout=10).stdout
+for a in json.loads(out or "[]"):
+    if a.get("status") == "busy" and a.get("sessionId"):
+        print(a["sessionId"])
