@@ -1,5 +1,5 @@
 // E2E test: with tabs and TELEGRAM_BUSY_CMD, the relay keeps "typing…" going in the tab of every busy
-// session (and only there). Mock Bot API and fake sessions in a temporary state dir (never a real bot).
+// session (and only there), with ⚙️ in its tab name once it has worked 10 s, gone when it stops. Mock Bot API and fake sessions in a temporary state dir (never a real bot).
 // Usage: bun run tests/relay-typing.ts "$PWD/relay.ts"
 import { spawn } from 'child_process'
 import { createHash } from 'crypto'
@@ -11,9 +11,10 @@ import { join } from 'path'
 const RELAY = process.argv[2]
 const VERSION = createHash('sha256').update(readFileSync(RELAY)).digest('hex').slice(0, 12)
 const dir = mkdtempSync(join(tmpdir(), 'tabs-'))
-// The busy script names B as the only busy session.
+// The busy script prints the file `busy`: B at first.
 const busyCmd = join(dir, 'busy.sh')
-writeFileSync(busyCmd, '#!/bin/sh\necho bbbb\n', { mode: 0o755 })
+writeFileSync(join(dir, 'busy'), 'bbbb\n')
+writeFileSync(busyCmd, `#!/bin/sh\ncat ${join(dir, 'busy')}\n`, { mode: 0o755 })
 writeFileSync(join(dir, 'access.json'), JSON.stringify({ dmPolicy: 'allowlist', allowFrom: ['111'] }))
 
 const calls: { method: string, body: any }[] = []
@@ -101,6 +102,15 @@ try {
   check('busy B: typing in its tab, renewed', typing(b.topic) >= 2, of('sendChatAction'))
   check('idle A: no typing', typing(a.topic) === 0, of('sendChatAction'))
   check('no typing outside a tab', of('sendChatAction').every(c => c.body.message_thread_id), of('sendChatAction'))
+
+  const renames = (t: number) => of('editForumTopic').filter(c => c.body.message_thread_id === t).map(c => String(c.body.name))
+  check('no ⚙️ before 10 s', !renames(b.topic).some(n => n.startsWith('⚙️')), renames(b.topic))
+  await wait(() => renames(b.topic).some(n => n.startsWith('⚙️')), 12000)
+  check('⚙️ in B\'s tab name after 10 s busy', renames(b.topic).at(-1) === '⚙️ 2', renames(b.topic))
+  check('A never ⚙️', !renames(a.topic).some(n => n.startsWith('⚙️')), renames(a.topic))
+  writeFileSync(join(dir, 'busy'), '')
+  await wait(() => renames(b.topic).at(-1) === '2', 8000)
+  check('⚙️ gone when B stops', renames(b.topic).at(-1) === '2', renames(b.topic))
 } finally {
   relay.kill(); procs.forEach(p => p.kill()); server.stop(true)
   console.log(failed ? `${failed} FAILED` : 'ALL PASS')
