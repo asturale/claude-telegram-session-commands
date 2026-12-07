@@ -264,7 +264,8 @@ Bot API itself.
   `TELEGRAM_NEW_CMD` unset it goes to the active session instead. With
   `TELEGRAM_BUSY_CMD` (`scripts/claude-tg-busy`: the conversation ids of busy
   sessions, one per line) the relay keeps "typing…" going in the tab of every
-  session that is working. Sessions started before the update keep talking in
+  session that is working, and puts ⚙️ in front of the tab's name once a turn
+  has run 10 s (the tab list does not show "typing…"). Sessions started before the update keep talking in
   the main chat until they're reloaded. `TELEGRAM_TOPICS=0` turns topics off
   again. Tabs are stored per conversation in `relay-topics.json`.
 - The other commands (`/stop`, `/model`, `/progress`, …) act on the active

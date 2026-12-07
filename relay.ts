@@ -328,6 +328,7 @@ type Client = {
   topic: number // that tab's message_thread_id (0: none yet)
   topicName: string // the tab's name as last set
   topicPending: boolean
+  busySince: number // since when TELEGRAM_BUSY_CMD has seen it working (0: not)
   replaced: boolean
   closing: boolean
   closeCheck: boolean // its server.ts has the close_check tool
@@ -686,8 +687,11 @@ async function runRelay(): Promise<void> {
     return run
   }
   // The tab's name: the session's label after an icon for what it needs (not "busy": that changes every turn).
+  // With TELEGRAM_BUSY_CMD, ⚙️ once a turn has run BUSY_ICON_MS (short turns would only flicker).
+  const BUSY_ICON_MS = 10_000
   const topicName = (c: Client) => {
     const g = groupOf(c)
+    if (c.busySince && Date.now() - c.busySince >= BUSY_ICON_MS) return `⚙️ ${label(c)}`.slice(0, 128)
     return `${g === 'busy' || g === 'open' ? '' : `${iconOf(c)} `}${label(c)}`.slice(0, 128)
   }
   const syncTopic = async (c: Client) => {
@@ -878,7 +882,8 @@ async function runRelay(): Promise<void> {
   setTimeout(() => void tick(), 5000)
   setInterval(() => void tick(), OVERVIEW_MS)
 
-  // "typing…" in the tab of every busy session, renewed before Telegram's 5 s run out.
+  // "typing…" in the tab of every busy session, renewed before Telegram's 5 s run out,
+  // and ⚙️ in its name (topicName) while it works.
   let typingRun = false
   if (TOPICS && BUSY_CMD) setInterval(async () => {
     const chat = topicChat()
@@ -887,7 +892,15 @@ async function runRelay(): Promise<void> {
     try {
       const busy = new Set((await runWith(BUSY_CMD, [], undefined, false, 4000)).split('\n').filter(Boolean))
       for (const c of clients) {
-        if (c.topic && busy.has(c.sessionId)) await api.sendChatAction(chat, 'typing', { message_thread_id: c.topic }).catch(() => {})
+        if (busy.has(c.sessionId)) {
+          // Working again: no longer waiting or done; the next tick says what it is after this turn.
+          if (!c.busySince) Object.assign(c, { busySince: Date.now(), state: '' })
+          c.status = 'busy'
+          if (c.topic) await api.sendChatAction(chat, 'typing', { message_thread_id: c.topic }).catch(() => {})
+        } else if (c.busySince) {
+          Object.assign(c, { busySince: 0, status: 'idle' })
+        }
+        void syncTopic(c)
       }
     } finally {
       typingRun = false
@@ -1852,7 +1865,7 @@ async function runRelay(): Promise<void> {
           model: inherited?.model || took?.model || prev?.model || '', status: '', lastActive: Date.now(), state: '', note: '', at: 0, replaced: old, closing: false,
           closeCheck: msg.closeCheck === true, closeAsk: null, closeNote: '',
           nameTries: 0, nameTimer: null,
-          topics: msg.topics === true, topic: inherited?.topic || (sessionId && loadTopics()[sessionId]) || 0, topicName: '', topicPending: false,
+          topics: msg.topics === true, topic: inherited?.topic || (sessionId && loadTopics()[sessionId]) || 0, topicName: '', topicPending: false, busySince: 0,
         }
         // Its tab already has this name (a relay restart, a reconnect): no rename, which would show in the tab.
         if (client.topic) client.topicName = topicName(client)
