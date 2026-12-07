@@ -127,6 +127,23 @@ try {
   await connect(lateProc.pid!, SID_C)
   await wait(() => !sleepFile()[SID_C])
   check('late reconnect removes the entry', !sleepFile()[SID_C], sleepFile())
+
+  // 7. ✕ next to a sleeper drops it from the list without resuming it.
+  const dProc = spawn('sleep', ['120']); procs.push(dProc)
+  const SID_D = '44444444-4444-4444-4444-444444444444'
+  const d1 = await connect(dProc.pid!, SID_D)
+  await Bun.sleep(300)
+  d1.destroy()
+  await wait(() => !!sleepFile()[SID_D], 20000)
+  queue.push({ message: { message_id: 3, date: 0, chat, from, text: '/sessions', entities: [{ type: 'bot_command', offset: 0, length: 9 }] } })
+  const before = sends().length
+  await wait(() => sends().length > before && !!lastList(), 12000)
+  const dRow = (lastList()?.body.reply_markup?.inline_keyboard ?? []).find((r: any) => r[0].callback_data === `relay:wake:${SID_D}`)
+  check('sleeper row has ✕', dRow?.[1]?.callback_data === `relay:forget:${SID_D}`, dRow)
+  queue.push({ callback_query: { id: 'f1', from, chat_instance: 'x', data: `relay:forget:${SID_D}`, message: { message_id: 4003, date: 0, chat, from: { id: 1, is_bot: true, first_name: 'Bot' }, text: 'x' } } })
+  await wait(() => calls.some(c => c.method === 'answerCallbackQuery' && c.body.callback_query_id === 'f1'))
+  check('forget removes the entry', !sleepFile()[SID_D], sleepFile())
+  check('forget does not resume', readFileSync(resumed, 'utf8').trim().split('\n').length === 1)
 } finally {
   relay.kill(); procs.forEach(p => p.kill()); server.stop(true)
   console.log(failed ? `${failed} FAILED` : 'ALL PASS')

@@ -565,7 +565,7 @@ async function runRelay(): Promise<void> {
       }
     }
     if (sleeping.length) lines.push('', `💤 Asleep (${sleeping.length})`, ...sleeping.map(([, z]) => z.title))
-    lines.push('', `● = active. Tap a name to switch${PROGRESS ? ', 📈 to follow' : ''}${RECAP_CMD ? ', 📝 for a recap' : ''}, ✕ to close${sleeping.length ? ', 💤 to resume' : ''}.`)
+    lines.push('', `● = active. Tap a name to switch${PROGRESS ? ', 📈 to follow' : ''}${RECAP_CMD ? ', 📝 for a recap' : ''}, ✕ to close${sleeping.length ? ', 💤 to resume (✕ next to it: drop it from the list)' : ''}.`)
     // The name gets a full-width row of its own, the actions a row below it:
     // squeezed next to three buttons, names were cut off after a few letters.
     for (const c of sorted) {
@@ -578,7 +578,9 @@ async function runRelay(): Promise<void> {
         { text: '✕', callback_data: `relay:ask:${c.pid}` },
       ])
     }
-    for (const [id, z] of sleeping) rows.push([{ text: `💤 ${z.title}`, callback_data: `relay:wake:${id}` }])
+    for (const [id, z] of sleeping) {
+      rows.push([{ text: `💤 ${z.title}`, callback_data: `relay:wake:${id}` }, { text: '✕', callback_data: `relay:forget:${id}` }])
+    }
     const done = of('done').length
     if (done && CLOSE_CMD) rows.push([{ text: `🧹 Close all done (${done})`, callback_data: 'relay:sweep' }])
     if (NEW_CMD) rows.push([{ text: '+ New session', callback_data: 'relay:newmenu' }])
@@ -1337,6 +1339,20 @@ async function runRelay(): Promise<void> {
         await answer(`Resuming ${z.title}…`)
         if (msgId && q.message && !isList(q.message)) await edit(`▶ Resuming ${z.title}…`)
         void runWith(RESUME_CMD, [arg], active?.pid, true)
+        scheduleOverview()
+        break
+      }
+      case 'forget': {
+        // Only off the list: the conversation stays, and /resume still finds it.
+        const all = loadSleeping()
+        const z = Object.hasOwn(all, arg) ? all[arg] : undefined
+        if (z) {
+          delete all[arg]
+          saveSleeping(all)
+        }
+        await answer(z ? `${z.title}: off the list (still under /resume)` : 'Already gone.')
+        if (z && msgId && q.message && !isList(q.message)) await edit(`✕ ${z.title}: off the list (still under /resume).`)
+        scheduleOverview()
         break
       }
       case 'newmenu':
