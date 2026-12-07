@@ -58,6 +58,7 @@
  * With TELEGRAM_TOPICS=1 every session that supports it (hello `topics`) gets a
  * tab (a topic in the private chat) of its own: messages typed there go to it,
  * it sends into it, a fork keeps it, /close deletes it, a sleeper keeps it.
+ * A plain message in the main chat then opens a new session (as /new <text>).
  * TELEGRAM_TOPICS=0 turns topic mode off for the bot again.
  * Names are kept per conversation in session-names.json, so scripts (such as a
  * /resume picker) can show them too, and carry over to a session's replacement.
@@ -1677,6 +1678,13 @@ async function runRelay(): Promise<void> {
     // Everything sent after /new is for the session it opens, also while that starts.
     if (opening && m?.chat.type === 'private' && owner(m.from?.id)) {
       opening.updates.push(u)
+      return
+    }
+    // With tabs, a message in the general chat (not in a tab, no reply, no command
+    // for the session) opens a new session, as /new with that text would.
+    if (TOPICS && NEW_CMD && m && !m.message_thread_id && !m.reply_to_message && m.chat.type === 'private' &&
+      owner(m.from?.id) && !(m.text ?? m.caption ?? '').startsWith('/')) {
+      await newMenu(String(m.chat.id), m.text ?? m.caption ?? '', u)
       return
     }
     if (active) {

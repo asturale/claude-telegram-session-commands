@@ -259,7 +259,9 @@ Bot API itself.
   in, and the `/sessions` buttons open the tabs. A fork (`/clear`, `/model`, …)
   keeps the tab; `/close` deletes it, with its messages (the conversation stays
   resumable); a session that goes to sleep keeps its tab, marked 💤, and typing
-  there offers to resume it. Sessions started before the update keep talking in
+  there offers to resume it. A plain message in the main chat (not a command,
+  not a reply) opens a new session with that text, as `/new <text>` would; with
+  `TELEGRAM_NEW_CMD` unset it goes to the active session instead. Sessions started before the update keep talking in
   the main chat until they're reloaded. `TELEGRAM_TOPICS=0` turns topics off
   again. Tabs are stored per conversation in `relay-topics.json`.
 - The other commands (`/stop`, `/model`, `/progress`, …) act on the active
