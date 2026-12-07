@@ -25,7 +25,14 @@
  *
  * Handled by the relay itself (owner-only, so they work with no session open):
  *   /sessions          list sessions; tap one to switch, ✕ to close it, 📈 to
- *                      run /progress in it without switching
+ *                      run /progress in it without switching. The list is
+ *                      pinned and kept up to date: its first line (what
+ *                      Telegram shows in the pinned bar) names the sessions
+ *                      waiting for you and counts the rest. With
+ *                      TELEGRAM_SESSION_STATE_CMD, `<cmd> <session id>` prints
+ *                      JSON {"state": "waiting"|"done"|"open", "note", "at": ms
+ *                      of the last change} for an idle session; the list groups
+ *                      by it and offers to close all done sessions at once
  *   /new [#name] [prompt]  `TELEGRAM_NEW_CMD <model>` on TELEGRAM_DEFAULT_MODEL,
  *                      named `name` when it connects. The prompt (or a photo or
  *                      file captioned /new …) and everything sent after /new
@@ -108,6 +115,9 @@ const SLEEPING_MS = 7 * 24 * 3600_000
 const HANDOVER_MS = 120_000
 const RESTART_FILE = join(STATE_DIR, 'relay-restart.json')
 const RESTART_MS = 30_000
+const OVERVIEW_FILE = join(STATE_DIR, 'relay-overview.json') // the pinned /sessions message
+const OVERVIEW_MS = 60_000 // how often the pinned list is brought up to date
+const QUIET_MS = 3 * 24 * 3600_000 // idle this long, and not waiting or done: "quiet"
 const RELAY_PATH = import.meta.path
 const diskVersion = () => {
   try {
@@ -295,6 +305,9 @@ type Client = {
   model: string
   status: string
   lastActive: number
+  state: string // TELEGRAM_SESSION_STATE_CMD: waiting, done, open or ''
+  note: string
+  at: number // last change of its conversation, ms (0: unknown)
   replaced: boolean
   closing: boolean
   closeCheck: boolean // its server.ts has the close_check tool
@@ -321,6 +334,7 @@ async function runRelay(): Promise<void> {
   const NEW_CMD = process.env.TELEGRAM_NEW_CMD
   const CLOSE_CMD = process.env.TELEGRAM_CLOSE_CMD
   const INFO_CMD = process.env.TELEGRAM_SESSION_INFO_CMD
+  const STATE_CMD = process.env.TELEGRAM_SESSION_STATE_CMD
   const PIN_CMD = process.env.TELEGRAM_PIN_CMD
   const PROGRESS = !!process.env.TELEGRAM_PROGRESS_CMD // handled by server.ts
   const RECAP_CMD = process.env.TELEGRAM_RECAP_CMD
@@ -454,7 +468,6 @@ async function runRelay(): Promise<void> {
       log(`saving names failed: ${e}`)
     }
   }
-  const statusText = (c: Client) => (c.status === 'busy' ? 'busy' : c.status === 'idle' ? 'idle' : c.status)
   const notify = (text: string, other?: Parameters<Api['sendMessage']>[2]) => {
     for (const chat of ownerChats()) void api.sendMessage(chat, text, other).catch(e => log(`notify failed: ${e}`))
   }
@@ -490,6 +503,7 @@ async function runRelay(): Promise<void> {
         })),
       }))
     } catch {}
+    scheduleOverview()
   }
 
   const setActive = (c: Client | null) => {
@@ -503,6 +517,105 @@ async function runRelay(): Promise<void> {
     }
     pushState()
   }
+
+  // ---- the pinned /sessions list ----------------------------------------
+  const GROUPS = [
+    { key: 'waiting', icon: '❓', title: 'Waiting for you' },
+    { key: 'busy', icon: '⚙️', title: 'Busy' },
+    { key: 'done', icon: '✅', title: 'Done, can close' },
+    { key: 'open', icon: '💬', title: 'Open' },
+    { key: 'quiet', icon: '🕸', title: 'Quiet for 3+ days' },
+  ]
+  const groupOf = (c: Client) =>
+    c.status === 'busy' ? 'busy'
+      : c.state === 'waiting' || c.state === 'done' ? c.state
+        : c.at && Date.now() - c.at > QUIET_MS ? 'quiet' : 'open'
+  const iconOf = (c: Client) => GROUPS.find(g => g.key === groupOf(c))!.icon
+  // Coarse on purpose: the pinned list is edited only when its text changes.
+  const ago = (ms: number) => {
+    const min = (Date.now() - ms) / 60_000
+    return min < 60 ? '<1h' : min < 1440 ? `${Math.floor(min / 60)}h` : `${Math.floor(min / 1440)}d`
+  }
+  // The /sessions message, and what the pinned one is edited to.
+  const renderSessions = () => {
+    const sleeping = Object.entries(loadSleeping()).sort((a, b) => b[1].at - a[1].at)
+    const rows: { text: string, callback_data: string }[][] = []
+    if (clients.length === 0 && sleeping.length === 0) {
+      if (NEW_CMD) rows.push([{ text: '+ New session', callback_data: 'relay:newmenu' }])
+      return { text: 'No sessions open. Start one with /new.', other: { reply_markup: { inline_keyboard: rows } } }
+    }
+    const rank = (c: Client) => GROUPS.findIndex(g => g.key === groupOf(c))
+    const sorted = [...clients].sort((a, b) => rank(a) - rank(b) || a.slot - b.slot)
+    const of = (key: string) => sorted.filter(c => groupOf(c) === key)
+    // The first line is what Telegram shows in the pinned bar: who waits for you by name, the rest counted.
+    const short = (c: Client) => label(c).slice(dot(c.slot).length)
+    const waiting = of('waiting')
+    const bar = [
+      ...(waiting.length ? [`❓ ${waiting.map(short).join(', ')}`] : STATE_CMD ? ['❓ nothing waits for you'] : []),
+      ...GROUPS.slice(1).filter(g => of(g.key).length).map(g => `${g.icon} ${of(g.key).length}`),
+      ...(sleeping.length ? [`💤 ${sleeping.length}`] : []),
+    ].join(' · ')
+    const lines = [bar]
+    for (const g of GROUPS) {
+      const cs = of(g.key)
+      if (!cs.length) continue
+      lines.push('', `${g.icon} ${g.title} (${cs.length})`)
+      for (const c of cs) {
+        lines.push(`${c === active ? '● ' : ''}${label(c)}${c.at ? ` · ${ago(c.at)}` : ''}${c.note && g.key !== 'busy' ? ` · ${c.note}` : ''}`)
+      }
+    }
+    if (sleeping.length) lines.push('', `💤 Asleep (${sleeping.length})`, ...sleeping.map(([, z]) => z.title))
+    lines.push('', `● = active. Tap a name to switch${PROGRESS ? ', 📈 to follow' : ''}${RECAP_CMD ? ', 📝 for a recap' : ''}, ✕ to close${sleeping.length ? ', 💤 to resume' : ''}.`)
+    // The name gets a full-width row of its own, the actions a row below it:
+    // squeezed next to three buttons, names were cut off after a few letters.
+    for (const c of sorted) {
+      rows.push([{
+        text: `${c === active ? '● ' : ''}${iconOf(c)} ${label(c)}${c.name && c.model ? ` (${shortModel(c.model)})` : ''}`,
+        callback_data: `relay:use:${c.pid}`,
+      }], [
+        ...(PROGRESS ? [{ text: '📈', callback_data: `relay:progress:${c.pid}` }] : []),
+        ...(RECAP_CMD ? [{ text: '📝', callback_data: `relay:recap:${c.pid}` }] : []),
+        { text: '✕', callback_data: `relay:ask:${c.pid}` },
+      ])
+    }
+    for (const [id, z] of sleeping) rows.push([{ text: `💤 ${z.title}`, callback_data: `relay:wake:${id}` }])
+    const done = of('done').length
+    if (done && CLOSE_CMD) rows.push([{ text: `🧹 Close all done (${done})`, callback_data: 'relay:sweep' }])
+    if (NEW_CMD) rows.push([{ text: '+ New session', callback_data: 'relay:newmenu' }])
+    const text = lines.join('\n')
+    // Telegram refuses longer texts, and the list would not show at all.
+    return { text: text.length > 4096 ? text.slice(0, 4095) + '…' : text, other: { reply_markup: { inline_keyboard: rows } } }
+  }
+  let overview: { chat: string, id: number } | null = null
+  try {
+    overview = JSON.parse(readFileSync(OVERVIEW_FILE, 'utf8'))
+  } catch {}
+  let shown = '' // what the pinned list shows: edited only on a change
+  let overviewTimer: ReturnType<typeof setTimeout> | null = null
+  const updateOverview = async () => {
+    if (!overview) return
+    const view = renderSessions()
+    const key = JSON.stringify(view)
+    if (key === shown) return
+    shown = key
+    const { chat, id } = overview
+    await api.editMessageText(chat, id, view.text, view.other).catch(e => {
+      if (/not modified/.test(String(e))) return
+      if (/not found|can't be edited/.test(String(e))) {
+        overview = null
+        rmSync(OVERVIEW_FILE, { force: true })
+      } else shown = '' // try again next time
+      log(`updating the pinned list failed: ${e}`)
+    })
+  }
+  const scheduleOverview = () => {
+    if (!overview || overviewTimer) return
+    overviewTimer = setTimeout(() => {
+      overviewTimer = null
+      void updateOverview()
+    }, 2000)
+  }
+  let sweep: number[] = [] // the done sessions "Close all done" offered to close
 
   // Pin every open session; after `delay` ms, so one that is only reconnecting keeps its pin.
   const syncPins = (delay = 0) => {
@@ -598,30 +711,46 @@ async function runRelay(): Promise<void> {
   // ---- relay commands --------------------------------------------------
 
   const sessionsList = async (chat: string) => {
-    const sleeping = Object.entries(loadSleeping()).sort((a, b) => b[1].at - a[1].at)
-    if (clients.length === 0 && sleeping.length === 0) {
-      await api.sendMessage(chat, 'No sessions open. Start one with /new.').catch(() => {})
-      return
-    }
     await Promise.race([Promise.all(clients.map(refresh)), new Promise(r => setTimeout(r, 10000))])
-    // The name gets a full-width row of its own, the actions a row below it:
-    // squeezed next to three buttons, names were cut off after a few letters.
-    const rows = [...clients].sort((a, b) => a.slot - b.slot).flatMap(c => [[
-      {
-        text: `${c === active ? '● ' : ''}${label(c)}${c.name && c.model ? ` (${shortModel(c.model)})` : ''}${c.status ? ` · ${statusText(c)}` : ''}`,
-        callback_data: `relay:use:${c.pid}`,
-      },
-    ], [
-      ...(PROGRESS ? [{ text: '📈', callback_data: `relay:progress:${c.pid}` }] : []),
-      ...(RECAP_CMD ? [{ text: '📝', callback_data: `relay:recap:${c.pid}` }] : []),
-      { text: '✕', callback_data: `relay:ask:${c.pid}` },
-    ]])
-    for (const [id, z] of sleeping) rows.push([{ text: `💤 ${z.title}`, callback_data: `relay:wake:${id}` }])
-    if (NEW_CMD) rows.push([{ text: '+ New session', callback_data: 'relay:newmenu' }])
-    await api.sendMessage(chat, `Sessions (● = active). Tap to switch${PROGRESS ? ', 📈 to follow' : ''}${RECAP_CMD ? ', 📝 for a recap' : ''}, ✕ to close${sleeping.length ? ', 💤 to resume a session that went to sleep' : ''}:`, {
-      reply_markup: { inline_keyboard: rows },
-    }).catch(e => log(`sessions failed: ${e}`))
+    const view = renderSessions()
+    const sent = await api.sendMessage(chat, view.text, view.other).catch(e => (log(`sessions failed: ${e}`), null))
+    if (!sent || !clients.length) return
+    // The newest list is the pinned one, kept up to date (tick); the one before is unpinned.
+    const old = overview
+    overview = { chat, id: sent.message_id }
+    shown = JSON.stringify(view)
+    try {
+      writeFileSync(OVERVIEW_FILE, JSON.stringify(overview))
+    } catch {}
+    await api.pinChatMessage(chat, sent.message_id, { disable_notification: true }).catch(e => log(`pinning the list failed: ${e}`))
+    if (old && old.chat === chat && old.id !== sent.message_id) await api.unpinChatMessage(chat, old.id).catch(() => {})
   }
+
+  // Every OVERVIEW_MS: the status of every session, then the state of the idle
+  // ones one at a time (each may run a model), then the pinned list.
+  let ticking = false
+  const tick = async () => {
+    if (ticking) return
+    ticking = true
+    try {
+      // One at a time: twenty `claude agents` at once every minute would weigh on a small server.
+      for (const c of [...clients]) {
+        await refresh(c)
+        if (!STATE_CMD || c.status === 'busy' || !c.sessionId || !clients.includes(c)) continue
+        try {
+          const r = JSON.parse((await runWith(STATE_CMD, [c.sessionId], c.pid, false, 120000)) || '{}')
+          c.state = r.state ?? c.state
+          c.note = r.note ?? c.note
+          c.at = r.at || c.at
+        } catch {}
+      }
+      await updateOverview()
+    } finally {
+      ticking = false
+    }
+  }
+  setTimeout(() => void tick(), 5000)
+  setInterval(() => void tick(), OVERVIEW_MS)
 
   const modelLabel = (value: string) => MODELS.find(x => x.value === value)?.label ?? value
 
@@ -1126,6 +1255,10 @@ async function runRelay(): Promise<void> {
     return true
   }
 
+  // The /sessions list, whose buttons stay when one is tapped: the only message with ✕ buttons.
+  const isList = (m: NonNullable<Update['callback_query']>['message']) =>
+    !!m && 'reply_markup' in m && !!m.reply_markup?.inline_keyboard.flat().some(b => 'callback_data' in b && b.callback_data.startsWith('relay:ask:'))
+
   const handleCallback = async (u: Update): Promise<boolean> => {
     const q = u.callback_query
     if (!q?.data?.startsWith('relay:')) return false
@@ -1148,9 +1281,7 @@ async function runRelay(): Promise<void> {
         }
         setActive(c)
         await answer(`Now talking to ${label(c)}`)
-        if (msgId && q.message && !('text' in q.message && q.message.text?.startsWith('Sessions'))) {
-          await api.editMessageReplyMarkup(chat, msgId).catch(() => {})
-        }
+        if (msgId && q.message && !isList(q.message)) await api.editMessageReplyMarkup(chat, msgId).catch(() => {})
         await api.sendMessage(chat, `→ Now talking to ${label(c)}.`).catch(() => {})
         break
       case 'ask':
@@ -1204,7 +1335,7 @@ async function runRelay(): Promise<void> {
         // The resumed fork gets a new conversation id: hand it the name on connect, like /new #name.
         expectReady.push({ model: '', until: Date.now() + READY_MS, name: z.name || undefined, announce: false, updates: [] })
         await answer(`Resuming ${z.title}…`)
-        if (msgId && q.message && !('text' in q.message && q.message.text?.startsWith('Sessions'))) await edit(`▶ Resuming ${z.title}…`)
+        if (msgId && q.message && !isList(q.message)) await edit(`▶ Resuming ${z.title}…`)
         void runWith(RESUME_CMD, [arg], active?.pid, true)
         break
       }
@@ -1212,6 +1343,32 @@ async function runRelay(): Promise<void> {
         await answer()
         await newMenu(chat, '')
         break
+      case 'sweep': {
+        const done = clients.filter(x => groupOf(x) === 'done')
+        await answer()
+        if (!done.length || !CLOSE_CMD) {
+          await api.sendMessage(chat, 'No done sessions to close.').catch(() => {})
+          break
+        }
+        sweep = done.map(x => x.pid)
+        await api.sendMessage(chat, `Close these ${done.length} done sessions? Each is asked first; one that is not sure ` +
+          `stays open until you decide.\n\n${done.map(x => `${label(x)}${x.note ? ` · ${x.note}` : ''}`).join('\n')}`, {
+          reply_markup: { inline_keyboard: [[
+            { text: 'Yes, close them', callback_data: 'relay:sweepgo' },
+            { text: 'Cancel', callback_data: 'relay:cancel' },
+          ]] },
+        }).catch(() => {})
+        break
+      }
+      case 'sweepgo': {
+        // Only those still done: one that got busy or asked something since is left alone.
+        const todo = sweep.map(byPid).filter((x): x is Client => !!x && groupOf(x) === 'done')
+        sweep = []
+        await answer()
+        await edit(todo.length ? `Closing ${todo.length} done sessions…` : 'Nothing left to close.')
+        for (const x of todo) await askClose(chat, x, u)
+        break
+      }
       case 'pick': {
         const key = `${chat}:${msgId}`
         const held = pendingPick.get(key)
@@ -1467,7 +1624,7 @@ async function runRelay(): Promise<void> {
         client = {
           sock, pid, slot, sessionId,
           name: keptName || (sessionId && loadNames()[sessionId]) || prev?.name || '',
-          model: inherited?.model || took?.model || prev?.model || '', status: '', lastActive: Date.now(), replaced: old, closing: false,
+          model: inherited?.model || took?.model || prev?.model || '', status: '', lastActive: Date.now(), state: '', note: '', at: 0, replaced: old, closing: false,
           closeCheck: msg.closeCheck === true, closeAsk: null, closeNote: '',
           nameTries: 0, nameTimer: null,
         }
