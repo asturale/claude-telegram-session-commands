@@ -692,7 +692,9 @@ async function runRelay(): Promise<void> {
     if (c.topic) {
       if (name === c.topicName) return
       c.topicName = name
-      await topicCall('renaming a tab', () => api.editForumTopic(chat, c.topic, { name }))
+      await topicCall('renaming a tab', () => api.editForumTopic(chat, c.topic, { name }).catch(e => {
+        if (!/not modified/i.test(String(e))) throw e // the same name it already had
+      }))
       return
     }
     c.topicPending = true
@@ -1781,6 +1783,8 @@ async function runRelay(): Promise<void> {
           nameTries: 0, nameTimer: null,
           topics: msg.topics === true, topic: inherited?.topic || (sessionId && loadTopics()[sessionId]) || 0, topicName: '', topicPending: false,
         }
+        // Its tab already has this name (a relay restart, a reconnect): no rename, which would show in the tab.
+        if (client.topic) client.topicName = topicName(client)
         // A fork (/model, /clear …) keeps the tab under its new conversation id.
         if (inherited?.topic) {
           saveTopic(inherited.sessionId, 0)
