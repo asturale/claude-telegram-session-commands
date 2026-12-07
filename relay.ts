@@ -47,6 +47,8 @@
  *   /2 [text]          text (or a photo or file captioned /2 …) to session 2 only,
  *                      without switching (forwards, photos and files sent
  *                      right after it go there too); /2 alone switches to it
+ *   /search words      `TELEGRAM_RESUME_CMD search <words>`: earlier conversations
+ *                      with all of those words; a tap resumes one (`<cmd> <id>`)
  *   /recap [n|all]     `TELEGRAM_RECAP_CMD <session id>` for the active session,
  *                      session n or all of them: a few lines on where it stands
  *   /login             run TELEGRAM_LOGIN_CMD (`claude auth login`) in a
@@ -166,7 +168,7 @@ function onLines(sock: Socket, handle: (msg: Msg) => void): void {
 type MenuItem = { command: string; description: string; help: string }
 
 // Bot menu: daily use, managing the session, settings, information, rarely.
-const MENU_ORDER = 'sessions,switch,new,progress,recap,stop,btw,' +
+const MENU_ORDER = 'sessions,switch,new,progress,recap,stop,btw,search,' +
   'clear,resume,name,close,compact,reload,' +
   'model,effort,mode,accept,skill,mcp,' +
   'status,usage,tasks,remember,' +
@@ -188,6 +190,7 @@ export function startRelayClient(o: {
     { command: 'switch', description: 'Switch to another session', help: '/switch [n] — switch to session n (no number: the list)' },
     { command: 'close', description: 'Close the active session', help: '/close [n] — close the active session, or session n' },
     { command: 'name', description: 'Name the active session', help: '/name [name] — name the active session (empty: model name)' },
+    ...(process.env.TELEGRAM_RESUME_CMD ? [{ command: 'search', description: 'Find an earlier conversation by its words', help: '/search <words> — find an earlier conversation by its words, tap to resume it' }] : []),
     ...(process.env.TELEGRAM_RECAP_CMD ? [{ command: 'recap', description: 'Where a session stands, in a few lines', help: '/recap [n|all] — where the active session (n, or all) stands, in a few lines' }] : []),
     ...(process.env.TELEGRAM_LOGIN_CMD ? [{ command: 'login', description: 'Sign Claude Code in again', help: '/login — sign Claude Code in again (link, then send the code back)' }] : []),
   )
@@ -1152,6 +1155,32 @@ async function runRelay(): Promise<void> {
     return true
   }
 
+  // /search words: earlier conversations with those words (`<RESUME_CMD> search`), a tap resumes one.
+  const searchCommand = async (chat: string, words: string) => {
+    if (!RESUME_CMD) {
+      await api.sendMessage(chat, '/search is not configured (TELEGRAM_RESUME_CMD).').catch(() => {})
+      return
+    }
+    if (!words) {
+      await api.sendMessage(chat, 'Usage: /search <words>: finds earlier conversations with all of those words.').catch(() => {})
+      return
+    }
+    const wait = await api.sendMessage(chat, `🔎 Searching for "${words}"…`).catch(() => null)
+    const out = await runWith(RESUME_CMD, ['search', words], active?.pid, false, 90000)
+    const hits = out.split('\n').map(l => l.split('\t'))
+      .filter(([v, l]) => l && /^(use-\d+|[A-Za-z0-9-]{1,40})$/.test(v))
+    const text = hits.length
+      ? `🔎 "${words}" found in:\n\n${hits.map(([, l, s], i) => `${i + 1}. ${l}${s ? `\n…${s}…` : ''}`).join('\n\n')}\n\nTap one to resume it (● = still open: switch to it).`
+      : `🔎 Nothing found for "${words}".`
+    const other = { reply_markup: { inline_keyboard: hits.map(([v, l], i) => [{
+      text: `${i + 1}. ${l}`,
+      callback_data: v.startsWith('use-') ? `relay:use:${v.slice(4)}` : `relay:resume:${v}`,
+    }]) } }
+    const body = text.length > 4096 ? text.slice(0, 4095) + '…' : text
+    if (wait) await api.editMessageText(chat, wait.message_id, body, other).catch(e => log(`search failed: ${e}`))
+    else await api.sendMessage(chat, body, other).catch(e => log(`search failed: ${e}`))
+  }
+
   const handleCommand = async (u: Update): Promise<boolean> => {
     const m = u.message
     if (!m || m.chat.type !== 'private' || !owner(m.from?.id)) return false
@@ -1161,7 +1190,7 @@ async function runRelay(): Promise<void> {
       await newMenu(String(m.chat.id), (cn[1] ?? '').trim(), u)
       return true
     }
-    const cm = /^\/(sessions|new|close|name|login|recap|switch|progress|stop)(?:@\w+)?(?:\s+([\s\S]*))?$/.exec(m.text ?? '')
+    const cm = /^\/(sessions|new|close|name|login|recap|switch|progress|stop|search)(?:@\w+)?(?:\s+([\s\S]*))?$/.exec(m.text ?? '')
     if (!cm) return false
     const chat = String(m.chat.id)
     const arg = (cm[2] ?? '').trim()
@@ -1190,6 +1219,7 @@ async function runRelay(): Promise<void> {
       return true
     }
     if (cm[1] === 'sessions') await sessionsList(chat)
+    else if (cm[1] === 'search') await searchCommand(chat, arg)
     else if (cm[1] === 'recap') await recapCommand(chat, (cm[2] ?? '').trim())
     else if (cm[1] === 'login') await startLogin(chat)
     else if (cm[1] === 'new') await newMenu(chat, (cm[2] ?? '').trim(), u)
@@ -1459,6 +1489,22 @@ async function runRelay(): Promise<void> {
         if (msgId && q.message && !isList(q.message)) await edit(`▶ Resuming ${z.title}…`)
         void runWith(RESUME_CMD, [arg], active?.pid, true)
         scheduleOverview()
+        break
+      }
+      case 'resume': {
+        // From /search: an earlier conversation, resumed next to the others (the list stays for more taps).
+        if (!RESUME_CMD || !/^[A-Za-z0-9-]{1,40}$/.test(arg)) {
+          await answer()
+          break
+        }
+        const all = loadSleeping()
+        if (Object.hasOwn(all, arg)) {
+          delete all[arg]
+          saveSleeping(all)
+        }
+        expectReady.push({ model: '', until: Date.now() + READY_MS, name: loadNames()[arg] || undefined, announce: false, updates: [] })
+        await answer('Resuming…')
+        void runWith(RESUME_CMD, [arg], active?.pid, true)
         break
       }
       case 'forget': {

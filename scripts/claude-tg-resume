@@ -8,6 +8,7 @@
                                  while its topic is unclear (claude-tg-autoname)
   claude-tg-resume recap <id>    a few lines on where a session stands (claude-tg-recap)
   claude-tg-resume state <id>    JSON: waiting/done/open + note, for the /sessions overview (claude-tg-state)
+  claude-tg-resume search <words>  "<value>\t<label>\t<snippet>" lines: conversations with every word (/search)
   claude-tg-resume list cloud[:n]  the claude.ai sessions that aren't archived (needs a
                                  full `claude auth login`, not a long-lived token)
   claude-tg-resume cloud-<id>    copy that claude.ai conversation and continue it in a
@@ -494,11 +495,71 @@ if sys.argv[1].startswith("cloud-"):
     f.chmod(0o600)
     os.execvp("claude-tg-session", ["claude-tg-session", "import", str(f), title])
 
-if sys.argv[1] != "list":
-    os.execvp("claude-tg-session", ["claude-tg-session", "resume", sys.argv[1]])
-
 EXTRA_STARTUP = prefixes("CLAUDE_TG_RESUME_SKIP")
 EXTRA_SIDE_TASK = prefixes("CLAUDE_TG_RESUME_HIDE")
+
+if sys.argv[1] == "search":
+    # /search (the relay): the newest conversations whose requests or Telegram replies contain
+    # every word, as "<value>\t<label>\t<snippet>" lines; value as for `list`.
+    words = [w.lower() for w in " ".join(sys.argv[2:]).split()][:8]
+    if not words:
+        sys.exit(0)
+    project = project_dir(setting("CLAUDE_TG_CWD", str(HOME)))
+    files = [str(f) for f in project.glob("*.jsonl")]
+    for w in words:  # grep first: reading every transcript in Python takes far too long
+        if not files:
+            break
+        r = subprocess.run(["grep", "-l", "-i", "-F", "-e", w, "--", *files], capture_output=True, text=True)
+        files = r.stdout.split("\n")[:-1]
+    files.sort(key=lambda f: os.stat(f).st_mtime, reverse=True)
+    names = load(TG / "session-names.json", {})
+    relay = load(TG / "relay-state.json", {}) if (TG / "relay.sock").exists() else {}
+    open_pids = {s.get("sessionId"): s["pid"] for s in relay.get("sessions", [])}
+    hits, seen = [], set()
+    for f in map(Path, files):
+        # Only what the user and the Telegram replies said, and only lines with one of the
+        # words: parsing every line of half a gigabyte of transcripts took a quarter minute.
+        parts = []
+        with open(f, "rb") as fh:
+            for line in fh:
+                low = line.lower()
+                if b'"tool_result"' in line or not any(w.encode() in low for w in words):
+                    continue
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                c = user_text(e)
+                if c is not None:
+                    parts.append(c)
+                    continue
+                content = (e.get("message") or {}).get("content")
+                if e.get("type") == "assistant" and isinstance(content, list):
+                    parts += [str((x.get("input") or {}).get("text", "")) for x in content
+                              if x.get("type") == "tool_use" and x.get("name", "").endswith("__reply")]
+        text = re.sub(r"\s+", " ", " ".join(parts))
+        low = text.lower()
+        if not all(w in low for w in words):  # only in tool output or system text
+            continue
+        p = first_prompt(f)
+        if not p or p in seen:  # side task, or an older fork of one already found
+            continue
+        seen.add(p)
+        i = low.index(words[0])
+        snippet = text[max(i - 40, 0):i + 80].replace("\t", " ").strip()
+        hits.append((f, p, snippet))
+        if len(hits) == SHOW + 2:
+            break
+    titles = titles_for([f for f, _, _ in hits if not names.get(f.stem)])
+    for f, p, snippet in hits:
+        when = datetime.fromtimestamp(f.stat().st_mtime).strftime("%d %b")
+        title = shorten(names.get(f.stem) or titles.get(f.stem) or p, LABEL_MAX - 9)
+        pid = open_pids.get(f.stem)
+        print(f"use-{pid}\t● {title} (open)\t{snippet}" if pid else f"{f.stem}\t{when} {title}\t{snippet}")
+    sys.exit(0)
+
+if sys.argv[1] != "list":
+    os.execvp("claude-tg-session", ["claude-tg-session", "resume", sys.argv[1]])
 if len(sys.argv) > 2 and sys.argv[2].startswith("cloud"):
     try:
         cloud_list(max(int(sys.argv[2].partition(":")[2] or 0), 0))
