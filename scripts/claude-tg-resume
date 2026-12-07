@@ -7,6 +7,7 @@
   claude-tg-resume name <id>     a short name for an open session, or nothing
                                  while its topic is unclear (claude-tg-autoname)
   claude-tg-resume recap <id>    a few lines on where a session stands (claude-tg-recap)
+  claude-tg-resume state <id>    JSON: waiting/done/open + note, for the /sessions overview (claude-tg-state)
   claude-tg-resume list cloud[:n]  the claude.ai sessions that aren't archived (needs a
                                  full `claude auth login`, not a long-lived token)
   claude-tg-resume cloud-<id>    copy that claude.ai conversation and continue it in a
@@ -426,6 +427,44 @@ if sys.argv[1] == "recap":
     subprocess.run(["rm", "-rf", str(project_dir(TITLES.parent / "titles"))])
     if r:
         print(r)
+    sys.exit(0)
+
+if sys.argv[1] == "state":
+    # claude-tg-state: does an idle session wait for the user, is it done, or neither?
+    # JSON {"state": "waiting"|"done"|"open"|"", "note", "at": last change in ms}.
+    sid = sys.argv[2] if len(sys.argv) > 2 else "-"
+    f = next((HOME / ".claude/projects").glob(f"*/{sid}.jsonl"), None)
+    if not f:
+        print("{}")
+        sys.exit(0)
+    st = f.stat()
+    cache_file = TITLES.parent / "session-states.json"
+    cache = load(cache_file, {})
+    hit = cache.get(sid, {})
+    out = {"state": hit.get("state", ""), "note": hit.get("note", ""), "at": int(st.st_mtime * 1000)}
+    model = setting("CLAUDE_TG_STATE_MODEL", "sonnet")
+    if hit.get("size") != st.st_size and model:
+        TITLE_MODEL = model
+        r = summarize(f, "Where does it stand NOW, from the user's point of view? Answer one line: a state, "
+                         "\" | \", then a note. State: waiting = Claude's latest message asks the user for "
+                         "something still unanswered (a decision, an answer, approval, a test, an action); "
+                         "done = the task is finished and nothing is open for anyone; open = anything else "
+                         "(work paused or ongoing, nothing asked of the user). Note: for waiting, what the user "
+                         "must do; otherwise the current task or outcome; at most 50 characters, in the language "
+                         "the user writes in, no full stop. Only the line.",
+                      limit=200, timeout=90, text=excerpt(f, limit=8000, part=1500, recent=True))
+        subprocess.run(["rm", "-rf", str(project_dir(TITLES.parent / "titles"))])
+        state, _, note = (r or "").partition("|")
+        state = state.strip(" *`").lower()
+        if state in ("waiting", "done", "open"):
+            out.update(state=state, note=note.strip(" .\"'*`")[:60])
+        # Also after an answer it can't read: the next try waits for a new message, not a minute.
+        cache = load(cache_file, {})  # another run may have written meanwhile
+        cache[sid] = {"size": st.st_size, "state": out["state"], "note": out["note"]}
+        tmp = cache_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cache))
+        tmp.replace(cache_file)
+    print(json.dumps(out))
     sys.exit(0)
 
 if sys.argv[1].startswith("cloud-"):

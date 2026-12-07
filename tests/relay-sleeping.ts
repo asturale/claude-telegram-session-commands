@@ -66,7 +66,7 @@ const wait = async (cond: () => boolean, ms = 4000) => {
 const chat = { id: 111, type: 'private' }
 const from = { id: 111, is_bot: false, first_name: 'K' }
 const sends = () => calls.filter(c => c.method === 'sendMessage')
-const lastList = () => sends().filter(s => String(s.body.text).startsWith('Sessions')).at(-1)
+const lastList = () => sends().filter(s => String(s.body.text).includes('● = active')).at(-1)
 const sleepFile = () => existsSync(join(dir, 'relay-sleeping.json')) ? JSON.parse(readFileSync(join(dir, 'relay-sleeping.json'), 'utf8')) : {}
 const SID_A = '11111111-1111-1111-1111-111111111111'
 const SID_B = '22222222-2222-2222-2222-222222222222'
