@@ -328,6 +328,7 @@ type Client = {
   topic: number // that tab's message_thread_id (0: none yet)
   topicName: string // the tab's name as last set
   topicPending: boolean
+  topicChecked: number // when its tab was last renamed, or checked by renaming it to the same name
   busySince: number // since when TELEGRAM_BUSY_CMD has seen it working (0: not)
   replaced: boolean
   closing: boolean
@@ -694,16 +695,25 @@ async function runRelay(): Promise<void> {
     if (c.busySince && Date.now() - c.busySince >= BUSY_ICON_MS) return `⚙️ ${label(c)}`.slice(0, 128)
     return `${g === 'busy' || g === 'open' ? '' : `${iconOf(c)} `}${label(c)}`.slice(0, 128)
   }
+  // Telegram tells a bot nothing when the owner deletes a tab; renaming it (even to the same
+  // name, which shows nothing) is the only quiet way to find out.
+  const TAB_CHECK_MS = 5 * 60_000
   const syncTopic = async (c: Client) => {
     const chat = topicChat()
-    if (!TOPICS || !c.topics || c.replaced || c.topicPending || !chat) return
+    if (!TOPICS || !c.topics || c.replaced || c.closing || c.topicPending || !chat) return
     const name = topicName(c)
     if (c.topic) {
-      if (name === c.topicName) return
+      if (name === c.topicName && Date.now() - c.topicChecked < TAB_CHECK_MS) return
       c.topicName = name
-      await topicCall('renaming a tab', () => api.editForumTopic(chat, c.topic, { name }).catch(e => {
+      // Gone at the first rename (a resumed session whose tab was deleted while asleep): only a new tab.
+      const known = c.topicChecked > 0
+      c.topicChecked = Date.now()
+      const r = await topicCall('renaming a tab', () => api.editForumTopic(chat, c.topic, { name }).catch(e => {
+        if (/TOPIC_ID_INVALID/.test(String(e))) return 'gone' as const
         if (!/not modified/i.test(String(e))) throw e // the same name it already had
+        return true
       }))
+      if (r === 'gone') tabDeleted(c, known)
       return
     }
     c.topicPending = true
@@ -716,7 +726,22 @@ async function runRelay(): Promise<void> {
     }
     c.topic = t.message_thread_id
     c.topicName = name
+    c.topicChecked = Date.now()
     saveTopic(c.sessionId, c.topic)
+    pushState()
+  }
+  // The owner deleted a session's tab: done with it, so close it (it can be resumed).
+  // Without TELEGRAM_CLOSE_CMD, or a tab that was already gone when it connected: a new tab.
+  const tabDeleted = (c: Client, close: boolean) => {
+    close &&= !!CLOSE_CMD && !c.closing && clients.includes(c)
+    log(`tab of session ${label(c)} was deleted, ${close ? 'closing it' : 'making a new one'}`)
+    c.topic = 0
+    c.topicName = ''
+    saveTopic(c.sessionId, 0)
+    if (!close) return pushState()
+    // Not into the tab of the update that found it gone (thread): that is the deleted one.
+    thread.exit(() => notify(`You deleted the tab of ${label(c)}, so that session is closed. /resume brings it back.`))
+    closeNow(c)
     pushState()
   }
   // shortcut: a sleeper's tab outlives its 💤 entry (a week), until deleted by hand; fine for a few a week.
@@ -1868,7 +1893,7 @@ async function runRelay(): Promise<void> {
           model: inherited?.model || took?.model || prev?.model || '', status: '', lastActive: Date.now(), state: '', note: '', at: 0, replaced: old, closing: false,
           closeCheck: msg.closeCheck === true, closeAsk: null, closeNote: '',
           nameTries: 0, nameTimer: null,
-          topics: msg.topics === true, topic: inherited?.topic || (sessionId && loadTopics()[sessionId]) || 0, topicName: '', topicPending: false, busySince: 0,
+          topics: msg.topics === true, topic: inherited?.topic || (sessionId && loadTopics()[sessionId]) || 0, topicName: '', topicPending: false, topicChecked: 0, busySince: 0,
         }
         // Its tab already has this name (a relay restart, a reconnect): no rename, which would show in the tab.
         if (client.topic) client.topicName = topicName(client)

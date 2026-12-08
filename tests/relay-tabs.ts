@@ -18,6 +18,7 @@ writeFileSync(join(dir, 'access.json'), JSON.stringify({ dmPolicy: 'allowlist', 
 const calls: { method: string, body: any }[] = []
 const queue: any[] = []
 let nextId = 5000, updId = 1, nextTopic = 100
+const deleted = new Set<number>() // tabs the owner deleted in the app
 const server = Bun.serve({
   port: 0,
   async fetch(req) {
@@ -29,6 +30,9 @@ const server = Bun.serve({
       return Response.json({ ok: true, result: queue.splice(0).map(u => ({ update_id: updId++, ...u })) })
     }
     if (method === 'getMe') return Response.json({ ok: true, result: { id: 1, is_bot: true, first_name: 'Bot', username: 'test_bot' } })
+    if (method === 'editForumTopic' && deleted.has(Number(body.message_thread_id))) {
+      return Response.json({ ok: false, error_code: 400, description: 'Bad Request: TOPIC_ID_INVALID' })
+    }
     if (method === 'createForumTopic') {
       return Response.json({ ok: true, result: { message_thread_id: nextTopic++, name: body.name, icon_color: 0 } })
     }
@@ -165,6 +169,27 @@ try {
   const asleep = of('sendMessage').find(c => String(c.body.text).includes('is asleep'))
   check('asleep tab offers resume, in that tab', asleep?.body.message_thread_id === t && asleep?.body.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data === 'relay:wake:aaaa-fork', asleep?.body)
   check('nothing delivered elsewhere', !old.got.includes('are you there?'), old.got)
+
+  // 7. A tab the owner deleted (seen when renaming it) closes its session, and gets no new tab.
+  const d = await connect('dddd')
+  await wait(() => d.topic > 0)
+  deleted.add(d.topic)
+  const made = of('createForumTopic').length
+  say('/name gone', d.topic)
+  await wait(() => of('sendMessage').some(c => String(c.body.text).includes('You deleted the tab')))
+  const bye = of('sendMessage').find(c => String(c.body.text).includes('You deleted the tab'))
+  check('deleted tab: told in the general chat', !!bye && bye.body.message_thread_id == null, bye?.body)
+  check('deleted tab forgotten', !topicsFile().dddd, topicsFile())
+  await Bun.sleep(1000)
+  check('no new tab for the closing session', of('createForumTopic').length === made, of('createForumTopic').slice(made))
+
+  // 8. Resumed with a tab that was deleted while it was away: a new tab, not closed.
+  writeFileSync(join(dir, 'relay-topics.json'), JSON.stringify({ ...topicsFile(), eeee: 900 }))
+  deleted.add(900)
+  const e = await connect('eeee')
+  await wait(() => e.topic > 0 && e.topic !== 900)
+  check('stale tab replaced by a new one', e.topic > 0 && e.topic !== 900 && topicsFile().eeee === e.topic, { topic: e.topic, file: topicsFile() })
+  check('and the session is not closed', !of('sendMessage').some(c => String(c.body.text).includes('the tab of 2')), of('sendMessage').map(c => c.body.text).slice(-3))
 } finally {
   relay.kill(); procs.forEach(p => p.kill()); server.stop(true)
   console.log(failed ? `${failed} FAILED` : 'ALL PASS')
