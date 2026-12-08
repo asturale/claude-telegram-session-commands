@@ -259,7 +259,10 @@ Bot API itself.
   in, and the `/sessions` buttons open the tabs. A fork (`/clear`, `/model`, …)
   keeps the tab; `/close` deletes it, with its messages (the conversation stays
   resumable); a session that goes to sleep keeps its tab, marked 💤, and typing
-  there offers to resume it. A plain message in the main chat (not a command,
+  there offers to resume it. Deleting a tab in Telegram closes its session as
+  `/close` would (Telegram tells a bot nothing, so the relay renames each tab
+  to its own name every 5 minutes, which shows nothing, and notices within that
+  time). A plain message in the main chat (not a command,
   not a reply) opens a new session with that text, as `/new <text>` would; with
   `TELEGRAM_NEW_CMD` unset it goes to the active session instead. With
   `TELEGRAM_BUSY_CMD` (`scripts/claude-tg-busy`: the conversation ids of busy
