@@ -416,6 +416,8 @@ async function runRelay(): Promise<void> {
     active: number | null
     sessions: { pid: number, slot: number, name: string, model: string }[]
     owners?: [string, number][]
+    expect?: Opening[]
+    opening?: number // index in `expect`
   }
   let restart: Snapshot | null = null
   const restartUntil = Date.now() + RESTART_MS
@@ -959,14 +961,26 @@ async function runRelay(): Promise<void> {
     const entry: Opening = { model, until: Date.now() + READY_MS, name, announce: !prompt, updates }
     expectReady.push(entry)
     opening = entry
-    // Never connected: say so, rather than hold the messages forever.
-    setTimeout(() => {
-      if (!expectReady.includes(entry)) return
-      expectReady.splice(expectReady.indexOf(entry), 1)
-      if (opening === entry) opening = null
-      notify(`The new session did not start${entry.updates.length ? `; ${entry.updates.length} message(s) sent to it were not delivered` : ''}.`)
-    }, READY_MS)
+    expire(entry)
     void runWith(NEW_CMD!, [model], active?.pid, true, undefined, perm ? { CLAUDE_TG_NEW_PERM: perm } : {})
+  }
+
+  // Never connected: say so, rather than hold the messages forever.
+  const expire = (entry: Opening) => setTimeout(() => {
+    if (!expectReady.includes(entry)) return
+    expectReady.splice(expectReady.indexOf(entry), 1)
+    if (opening === entry) opening = null
+    notify(`The new session did not start${entry.updates.length ? `; ${entry.updates.length} message(s) sent to it were not delivered` : ''}.`)
+  }, Math.max(0, entry.until - Date.now()))
+
+  // Sessions the previous relay was still opening, with the messages held for them: a session that
+  // loaded a newer relay.ts makes the relay restart right as it connects (see `hello`).
+  {
+    const held = restart?.expect ?? []
+    expectReady = held.filter(e => e.until > Date.now())
+    opening = held[restart?.opening ?? -1] ?? null
+    if (opening && !expectReady.includes(opening)) opening = null
+    expectReady.forEach(expire)
   }
 
   const newMenu = async (chat: string, prompt: string, update?: Update) => {
@@ -1787,7 +1801,9 @@ async function runRelay(): Promise<void> {
         active: active?.pid ?? null,
         sessions: clients.map(c => ({ pid: c.pid, slot: c.slot, name: c.name, model: c.model })),
         owners: [...owners],
-      }))
+        expect: expectReady,
+        opening: opening ? expectReady.indexOf(opening) : -1,
+      }), { mode: 0o600 }) // holds message text now
     } catch {}
     process.exit(0)
   }
@@ -1908,7 +1924,8 @@ async function runRelay(): Promise<void> {
         const replaces = inherited?.pid ?? took?.pid
         log(`session ${slot} connected (pid ${client.pid}${replaces ? `, replaces ${replaces}` : ''}${old ? ', replaced' : ''}${back ? ', reconnected' : ''})`)
         expectReady = expectReady.filter(e => e.until > Date.now())
-        const ready = !inherited && !took && !back && !old ? expectReady.shift() : undefined
+        // A session the previous relay already had (`prev`) is reconnecting, not the one being opened.
+        const ready = !inherited && !took && !back && !prev ? expectReady.shift() : undefined
         if (ready && ready === opening) opening = null
         if (ready) client.model ||= ready.model
         if (ready?.topic && !client.topic) {
