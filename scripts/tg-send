@@ -6,7 +6,7 @@ Works next to a running Telegram session: sendMessage does not clash with the
 plugin's getUpdates poller. The token comes from the plugin's .env, the chat id
 is the first allowFrom entry in access.json.
 """
-import json, os, sys, urllib.parse, urllib.request
+import json, os, sys, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
 STATE = Path(os.environ.get("TELEGRAM_STATE_DIR") or Path.home() / ".claude/channels/telegram")
@@ -17,6 +17,7 @@ chat_id = json.loads((STATE / "access.json").read_text())["allowFrom"][0]
 
 text = " ".join(sys.argv[1:]) if len(sys.argv) > 1 else sys.stdin.read()
 text = text.strip() or "(empty message)"
+thread = 0
 # With the relay: the same "[2·sonnet] " label as the plugin's own messages.
 try:
     relay = json.loads((STATE / "relay-state.json").read_text())
@@ -24,12 +25,27 @@ try:
     sid = os.environ.get("TELEGRAM_SESSION_ID", "")  # for callers outside the session, e.g. hooks
     # The session id wins: background sessions inherit a stale TELEGRAM_SESSION_PID
     # (that of whichever session started the daemon), which would mislabel the message.
-    tag = next((s["label"] for s in relay["sessions"]
-                if (s.get("sessionId") == sid if sid else s["pid"] == me)), "")
-    if relay.get("multi") and tag:
-        text = f"[{tag}] {text}"
-except (OSError, ValueError, KeyError, TypeError):
+    s = next((s for s in relay["sessions"]
+              if (s.get("sessionId") == sid if sid else s["pid"] == me)), {})
+    if relay.get("multi") and s.get("label"):
+        text = f"[{s['label']}] {text}"
+    # With tabs (TELEGRAM_TOPICS=1): into that session's own tab.
+    thread = json.loads((STATE / "relay-topics.json").read_text()).get(s.get("sessionId") or "", 0)
+except (OSError, ValueError, KeyError, TypeError, AttributeError):
     pass
-for i in range(0, len(text), 4000):
-    data = urllib.parse.urlencode({"chat_id": chat_id, "text": text[i:i + 4000]}).encode()
+
+
+def send(chunk, thread):
+    params = {"chat_id": chat_id, "text": chunk, **({"message_thread_id": thread} if thread else {})}
+    data = urllib.parse.urlencode(params).encode()
     urllib.request.urlopen(f"https://api.telegram.org/bot{token}/sendMessage", data, timeout=20).read()
+
+
+for i in range(0, len(text), 4000):
+    try:
+        send(text[i:i + 4000], thread)
+    except urllib.error.HTTPError:
+        if not thread:
+            raise
+        thread = 0  # the tab is gone (closed, or tabs turned off): the main chat then
+        send(text[i:i + 4000], thread)
