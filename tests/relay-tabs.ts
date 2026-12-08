@@ -120,6 +120,17 @@ try {
   const btn = (list?.body.reply_markup?.inline_keyboard ?? []).flat().find((x: any) => x.url)
   check('list buttons open the tabs', !!btn && /^https:\/\/t\.me\/test_bot\/\d+$/.test(btn.url), list?.body.reply_markup)
 
+  // 3b. An auto-mode denial (from the hook, not from an update) lands in the session's tab.
+  const ovr = (sessionId: string) => {
+    const s = createConnection(join(dir, 'relay.sock'))
+    s.on('connect', () => s.end(JSON.stringify({ t: 'ovr-ask', session_id: sessionId, tool_name: 'Bash', tool_input: { command: `ls ${sessionId}` }, reason: 'test', cwd: dir }) + '\n'))
+  }
+  ovr('aaaa'); ovr('cccc')
+  const denied = (id: string) => of('sendMessage').find(c => String(c.body.text).includes(`ls ${id}`))
+  await wait(() => !!denied('aaaa') && !!denied('cccc'))
+  check('denial in A\'s tab, without a label', denied('aaaa')?.body.message_thread_id === a.topic && String(denied('aaaa')?.body.text).startsWith('🛑'), denied('aaaa')?.body)
+  check('denial for a session without a tab: general chat, labelled', denied('cccc')?.body.message_thread_id == null && String(denied('cccc')?.body.text).startsWith('['), denied('cccc')?.body)
+
   // 4. A fork (/model …) keeps the tab under its new conversation id.
   writeFileSync(join(dir, 'relay-handover'), JSON.stringify({ from: a.pid }))
   const a2 = await connect('aaaa-fork')

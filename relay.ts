@@ -1365,20 +1365,23 @@ async function runRelay(): Promise<void> {
     const reason = visible(String(msg.reason ?? '?')).slice(0, 300)
     const body = overruleShow(tool, inp)
     const why = noOverruleWhy(tool, inp, String(msg.cwd ?? ''))
+    // Hook messages come from no update, so name the session's tab here (no tab: the main chat).
+    const say = (text: string, other?: Parameters<Api['sendMessage']>[2]) =>
+      thread.run(c.topic, () => api.sendMessage(chat, `${c.topic ? '' : `[${label(c)}] `}${text}`, other))
     if (why) {
       overruleAsks.delete(id)
-      await api.sendMessage(chat, `[${label(c)}] 🛑 Auto mode denied ${tool}:\n\n${body.slice(0, 1500)}\n\nReason (as reported): ${reason}\n\nNo overrule: ${why}.`)
+      await say(`🛑 Auto mode denied ${tool}:\n\n${body.slice(0, 1500)}\n\nReason (as reported): ${reason}\n\nNo overrule: ${why}.`)
         .catch(err => log(`overrule message failed: ${err}`))
       return
     }
     if (body.length > 3000) {
       // Too long to review on a phone: no button rather than a cut-off approval.
       overruleAsks.delete(id)
-      await api.sendMessage(chat, `[${label(c)}] 🛑 Auto mode denied ${tool} (${body.length} characters, too long to review here; no overrule).\n\nReason (as reported): ${reason}`)
+      await say(`🛑 Auto mode denied ${tool} (${body.length} characters, too long to review here; no overrule).\n\nReason (as reported): ${reason}`)
         .catch(err => log(`overrule message failed: ${err}`))
       return
     }
-    await api.sendMessage(chat, `[${label(c)}] 🛑 Auto mode denied ${tool}:\n\n${body}\n\nReason (as reported): ${reason}\n\nAllow this exact call once?`, {
+    await say(`🛑 Auto mode denied ${tool}:\n\n${body}\n\nReason (as reported): ${reason}\n\nAllow this exact call once?`, {
       reply_markup: { inline_keyboard: [[
         { text: '✅ Do it anyway', callback_data: `ovr:yes:${id}` },
         { text: '❌ No', callback_data: `ovr:no:${id}` },
