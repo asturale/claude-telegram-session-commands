@@ -2,7 +2,7 @@
 // the relay answers in the tab it was asked in, a fork keeps the tab, /close removes it, a session
 // that goes to sleep keeps it (marked 💤), a message there resumes it, /close there drops it. Older sessions (no `topics` in hello) get no tab.
 // A mock Bot API and fake sessions on relay.sock, in a temporary state dir (never touches a real bot).
-// Takes about 25 s (one grace period). Usage: bun run tests/relay-tabs.ts "$PWD/relay.ts"
+// Takes about 25 s (one 15 s grace period, set via TELEGRAM_RELAY_GRACE_MS). Usage: bun run tests/relay-tabs.ts "$PWD/relay.ts"
 import { spawn } from 'child_process'
 import { createHash } from 'crypto'
 import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'fs'
@@ -50,7 +50,7 @@ const server = Bun.serve({
 const env: Record<string, string> = {
   PATH: process.env.PATH!, HOME: process.env.HOME!,
   TELEGRAM_STATE_DIR: dir, TELEGRAM_BOT_TOKEN: 'test', TELEGRAM_API_ROOT: `http://127.0.0.1:${server.port}`,
-  TELEGRAM_CLOSE_CMD: '/bin/true', TELEGRAM_RESUME_CMD: resumeCmd, TELEGRAM_TOPICS: '1', TELEGRAM_SESSION_DOTS: '0',
+  TELEGRAM_CLOSE_CMD: '/bin/true', TELEGRAM_RESUME_CMD: resumeCmd, TELEGRAM_TOPICS: '1', TELEGRAM_SESSION_DOTS: '0', TELEGRAM_RELAY_GRACE_MS: '15000',
 }
 const relay = spawn(process.execPath, [RELAY], { env, cwd: dir, stdio: ['ignore', 'inherit', 'inherit'] })
 
