@@ -57,7 +57,8 @@
  * Sessions get a fixed coloured dot per number (TELEGRAM_SESSION_DOTS=0: none).
  * With TELEGRAM_TOPICS=1 every session that supports it (hello `topics`) gets a
  * tab (a topic in the private chat) of its own: messages typed there go to it,
- * it sends into it, a fork keeps it, /close deletes it, a sleeper keeps it.
+ * it sends into it, a fork keeps it, /close deletes it, a sleeper keeps it
+ * (a message there resumes it and is handed over; /close there drops it).
  * A plain message in the main chat then opens a new session (as /new <text>).
  * TELEGRAM_TOPICS=0 turns topic mode off for the bot again.
  * Names are kept per conversation in session-names.json, so scripts (such as a
@@ -965,6 +966,19 @@ async function runRelay(): Promise<void> {
     void runWith(NEW_CMD!, [model], active?.pid, true, undefined, perm ? { CLAUDE_TG_NEW_PERM: perm } : {})
   }
 
+  // Resume a sleeper (TELEGRAM_RESUME_CMD); `updates` are handed to it once it connects.
+  const wake = (id: string, z: Sleeper, updates: Update[]) => {
+    const all = loadSleeping()
+    delete all[id]
+    saveSleeping(all)
+    // The resumed fork gets a new conversation id: hand it the name on connect, like /new #name.
+    const entry: Opening = { model: '', until: Date.now() + READY_MS, name: z.name || undefined, topic: z.topic, announce: false, updates }
+    expectReady.push(entry)
+    expire(entry)
+    void runWith(RESUME_CMD!, [id], active?.pid, true)
+    scheduleOverview()
+  }
+
   // Never connected: say so, rather than hold the messages forever.
   const expire = (entry: Opening) => setTimeout(() => {
     if (!expectReady.includes(entry)) return
@@ -1554,14 +1568,9 @@ async function runRelay(): Promise<void> {
           await answer(z ? 'Not configured (TELEGRAM_RESUME_CMD).' : 'Already resumed, or older than a week: see /resume.')
           break
         }
-        delete all[arg]
-        saveSleeping(all)
-        // The resumed fork gets a new conversation id: hand it the name on connect, like /new #name.
-        expectReady.push({ model: '', until: Date.now() + READY_MS, name: z.name || undefined, topic: z.topic, announce: false, updates: [] })
+        wake(arg, z, [])
         await answer(`Resuming ${z.title}…`)
         if (msgId && q.message && !isList(q.message)) await edit(`▶ Resuming ${z.title}…`)
-        void runWith(RESUME_CMD, [arg], active?.pid, true)
-        scheduleOverview()
         break
       }
       case 'resume': {
@@ -1680,10 +1689,35 @@ async function runRelay(): Promise<void> {
     const tab = TOPICS && tm?.message_thread_id ? clients.find(c => c.topic === tm.message_thread_id && !c.replaced) ?? null : null
     if (tab && tab !== active && owner(tm!.from?.id)) setActive(tab)
     if (TOPICS && tm?.message_thread_id && !tab && owner(tm.from?.id)) {
+      // Woken by an earlier message here and still starting: this one goes along.
+      // shortcut: a command sent in that window is handed to the session too, not handled here; fine, it lasts seconds.
+      const waking = expectReady.find(e => e.topic === tm.message_thread_id)
+      if (waking) {
+        waking.updates.push(u)
+        return
+      }
       const z = Object.entries(loadSleeping()).find(([, x]) => x.topic === tm.message_thread_id)
       if (z) {
-        await api.sendMessage(tm.chat.id, `💤 ${z[1].title} is asleep. Resume it to continue here.`, {
-          reply_markup: { inline_keyboard: [[{ text: `▶ Resume ${z[1].title}`, callback_data: `relay:wake:${z[0]}` }]] },
+        const [id, sl] = z
+        const text = tm.text ?? tm.caption ?? ''
+        if (/^\/close(?:@\w+)?\s*$/.test(text)) {
+          // Already gone: off the list with its tab; the conversation stays under /resume.
+          const all = loadSleeping()
+          delete all[id]
+          saveSleeping(all)
+          dropTopic(id, sl.topic)
+          scheduleOverview()
+          thread.exit(() => notify(`${sl.title} closed. /resume brings it back.`))
+          return
+        }
+        if (RESUME_CMD && !text.startsWith('/')) {
+          // A message in a sleeper's tab: resume it right away and hand it the message.
+          wake(id, sl, [u])
+          await api.sendMessage(tm.chat.id, `▶ Resuming ${sl.title}…`).catch(() => {})
+          return
+        }
+        await api.sendMessage(tm.chat.id, `💤 ${sl.title} is asleep. Resume it to continue here.`, {
+          reply_markup: { inline_keyboard: [[{ text: `▶ Resume ${sl.title}`, callback_data: `relay:wake:${id}` }]] },
         }).catch(() => {})
         return
       }

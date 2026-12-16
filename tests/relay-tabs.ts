@@ -1,11 +1,11 @@
 // E2E test for tabs (TELEGRAM_TOPICS=1): a topic per session, typing in a tab reaches that session,
 // the relay answers in the tab it was asked in, a fork keeps the tab, /close removes it, a session
-// that goes to sleep keeps it (marked 💤). Older sessions (no `topics` in hello) get no tab.
+// that goes to sleep keeps it (marked 💤), a message there resumes it, /close there drops it. Older sessions (no `topics` in hello) get no tab.
 // A mock Bot API and fake sessions on relay.sock, in a temporary state dir (never touches a real bot).
 // Takes about 25 s (one grace period). Usage: bun run tests/relay-tabs.ts "$PWD/relay.ts"
 import { spawn } from 'child_process'
 import { createHash } from 'crypto'
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'fs'
 import { createConnection } from 'net'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -14,6 +14,10 @@ const RELAY = process.argv[2]
 const VERSION = createHash('sha256').update(readFileSync(RELAY)).digest('hex').slice(0, 12)
 const dir = mkdtempSync(join(tmpdir(), 'tabs-'))
 writeFileSync(join(dir, 'access.json'), JSON.stringify({ dmPolicy: 'allowlist', allowFrom: ['111'] }))
+const resumed = join(dir, 'resumed')
+const resumeCmd = join(dir, 'resume.sh')
+writeFileSync(resumeCmd, `#!/bin/sh\necho "$1" >> ${resumed}\n`)
+chmodSync(resumeCmd, 0o755)
 
 const calls: { method: string, body: any }[] = []
 const queue: any[] = []
@@ -46,7 +50,7 @@ const server = Bun.serve({
 const env: Record<string, string> = {
   PATH: process.env.PATH!, HOME: process.env.HOME!,
   TELEGRAM_STATE_DIR: dir, TELEGRAM_BOT_TOKEN: 'test', TELEGRAM_API_ROOT: `http://127.0.0.1:${server.port}`,
-  TELEGRAM_CLOSE_CMD: '/bin/true', TELEGRAM_RESUME_CMD: '/bin/true', TELEGRAM_TOPICS: '1', TELEGRAM_SESSION_DOTS: '0',
+  TELEGRAM_CLOSE_CMD: '/bin/true', TELEGRAM_RESUME_CMD: resumeCmd, TELEGRAM_TOPICS: '1', TELEGRAM_SESSION_DOTS: '0',
 }
 const relay = spawn(process.execPath, [RELAY], { env, cwd: dir, stdio: ['ignore', 'inherit', 'inherit'] })
 
@@ -156,7 +160,7 @@ try {
   check('closed session\'s tab removed', of('deleteForumTopic').some(c => c.body.message_thread_id === b.topic), of('deleteForumTopic'))
   check('and forgotten', !topicsFile().bbbb, topicsFile())
 
-  // 6. Gone without /close: asleep, the tab stays (renamed 💤); typing there offers to resume.
+  // 6. Gone without /close: asleep, the tab stays (renamed 💤); a message there resumes it and is handed over.
   const t = a2.topic
   a2.sock.destroy()
   await wait(() => !!sleepFile()['aaaa-fork'], 20000)
@@ -164,11 +168,37 @@ try {
   await wait(() => of('editForumTopic').some(c => String(c.body.name).startsWith('💤')))
   check('tab marked 💤', of('editForumTopic').some(c => c.body.message_thread_id === t && String(c.body.name).startsWith('💤')), of('editForumTopic'))
   check('tab not removed', !of('deleteForumTopic').some(c => c.body.message_thread_id === t))
-  say('are you there?', t)
+  say('/name x', t)
   await wait(() => of('sendMessage').some(c => String(c.body.text).includes('is asleep')))
   const asleep = of('sendMessage').find(c => String(c.body.text).includes('is asleep'))
-  check('asleep tab offers resume, in that tab', asleep?.body.message_thread_id === t && asleep?.body.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data === 'relay:wake:aaaa-fork', asleep?.body)
-  check('nothing delivered elsewhere', !old.got.includes('are you there?'), old.got)
+  check('a command in an asleep tab still offers resume, in that tab', asleep?.body.message_thread_id === t && asleep?.body.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data === 'relay:wake:aaaa-fork', asleep?.body)
+  check('command did not resume', !existsSync(resumed))
+  say('are you there?', t)
+  await wait(() => existsSync(resumed))
+  check('message in an asleep tab resumes it', existsSync(resumed) && readFileSync(resumed, 'utf8').trim() === 'aaaa-fork', existsSync(resumed) && readFileSync(resumed, 'utf8'))
+  await wait(() => of('sendMessage').some(c => String(c.body.text).startsWith('▶ Resuming')))
+  const going = of('sendMessage').find(c => String(c.body.text).startsWith('▶ Resuming'))
+  check('told in that tab, no button', going?.body.message_thread_id === t && !going?.body.reply_markup, going?.body)
+  check('off the 💤 list', !sleepFile()['aaaa-fork'], sleepFile())
+  say('and this too', t)
+  await Bun.sleep(300)
+  check('nothing delivered elsewhere', !old.got.includes('are you there?') && !old.got.includes('and this too'), old.got)
+  const woke = await connect('aaaa-woke')
+  await wait(() => woke.got.length >= 2)
+  check('resumed session gets both messages, in order', woke.got.join('|') === 'are you there?|and this too', woke.got)
+  check('and keeps the tab', woke.topic === t && topicsFile()['aaaa-woke'] === t, { topic: woke.topic, file: topicsFile() })
+  check('resumed once', readFileSync(resumed, 'utf8').trim().split('\n').length === 1, readFileSync(resumed, 'utf8'))
+
+  // 6b. /close in an asleep tab: off the list and the tab removed at once, no resume.
+  writeFileSync(join(dir, 'relay-sleeping.json'), JSON.stringify({ zzzz: { name: 'zz', title: '9·zz', at: Date.now(), topic: 777 } }))
+  say('/close', 777)
+  await wait(() => of('deleteForumTopic').some(c => c.body.message_thread_id === 777))
+  check('/close in asleep tab removes the tab', of('deleteForumTopic').some(c => c.body.message_thread_id === 777), of('deleteForumTopic'))
+  check('and drops it from the list', !sleepFile().zzzz, sleepFile())
+  check('without resuming it', !readFileSync(resumed, 'utf8').includes('zzzz'))
+  await wait(() => of('sendMessage').some(c => String(c.body.text).includes('9·zz closed')))
+  const shut = of('sendMessage').find(c => String(c.body.text).includes('9·zz closed'))
+  check('told in the general chat', !!shut && shut.body.message_thread_id == null, shut?.body)
 
   // 7. A tab the owner deleted (seen when renaming it) closes its session, and gets no new tab.
   const d = await connect('dddd')
@@ -186,10 +216,11 @@ try {
   // 8. Resumed with a tab that was deleted while it was away: a new tab, not closed.
   writeFileSync(join(dir, 'relay-topics.json'), JSON.stringify({ ...topicsFile(), eeee: 900 }))
   deleted.add(900)
+  const byes = of('sendMessage').filter(c => String(c.body.text).includes('You deleted the tab')).length
   const e = await connect('eeee')
   await wait(() => e.topic > 0 && e.topic !== 900)
   check('stale tab replaced by a new one', e.topic > 0 && e.topic !== 900 && topicsFile().eeee === e.topic, { topic: e.topic, file: topicsFile() })
-  check('and the session is not closed', !of('sendMessage').some(c => String(c.body.text).includes('the tab of 2')), of('sendMessage').map(c => c.body.text).slice(-3))
+  check('and the session is not closed', of('sendMessage').filter(c => String(c.body.text).includes('You deleted the tab')).length === byes, of('sendMessage').map(c => c.body.text).slice(-3))
 } finally {
   relay.kill(); procs.forEach(p => p.kill()); server.stop(true)
   console.log(failed ? `${failed} FAILED` : 'ALL PASS')
