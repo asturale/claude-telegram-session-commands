@@ -258,8 +258,9 @@ Bot API itself.
   makes it the active one; the relay answers commands in the tab they were sent
   in, and the `/sessions` buttons open the tabs. A fork (`/clear`, `/model`, …)
   keeps the tab; `/close` deletes it, with its messages (the conversation stays
-  resumable); a session that goes to sleep keeps its tab, marked 💤, and typing
-  there offers to resume it. Deleting a tab in Telegram closes its session as
+  resumable); a session that goes to sleep keeps its tab, marked 💤: a message
+  there resumes it and is handed to it once it is back (a command offers a
+  resume button instead), and `/close` there drops it and its tab at once. Deleting a tab in Telegram closes its session as
   `/close` would (Telegram tells a bot nothing, so the relay renames each tab
   to its own name every 5 minutes, which shows nothing, and notices within that
   time). A plain message in the main chat (not a command,
