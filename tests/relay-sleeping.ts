@@ -1,7 +1,7 @@
 // E2E test for sleeping sessions: a session that goes away without /close is listed with 💤 under
 // /sessions and a tap resumes it (TELEGRAM_RESUME_CMD); /close does not make it sleep.
 // A mock Bot API and fake sessions on relay.sock, in a temporary state dir (never touches a real bot).
-// Takes ~40 s (two 15 s grace periods). Usage: bun run tests/relay-sleeping.ts "$PWD/relay.ts"
+// Takes ~40 s (two 15 s grace periods, set via TELEGRAM_RELAY_GRACE_MS). Usage: bun run tests/relay-sleeping.ts "$PWD/relay.ts"
 import { spawn } from 'child_process'
 import { createHash } from 'crypto'
 import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'fs'
@@ -41,7 +41,7 @@ const server = Bun.serve({
 const env: Record<string, string> = {
   PATH: process.env.PATH!, HOME: process.env.HOME!,
   TELEGRAM_STATE_DIR: dir, TELEGRAM_BOT_TOKEN: 'test', TELEGRAM_API_ROOT: `http://127.0.0.1:${server.port}`,
-  TELEGRAM_RESUME_CMD: resumeCmd, TELEGRAM_CLOSE_CMD: '/bin/true',
+  TELEGRAM_RESUME_CMD: resumeCmd, TELEGRAM_CLOSE_CMD: '/bin/true', TELEGRAM_RELAY_GRACE_MS: '15000',
 }
 const relay = spawn(process.execPath, [RELAY], { env, cwd: dir, stdio: ['ignore', 'inherit', 'inherit'] })
 

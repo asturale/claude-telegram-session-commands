@@ -373,7 +373,9 @@ async function runRelay(): Promise<void> {
   let pinned = '' // pids last handed to PIN_CMD
   let pinTimer: ReturnType<typeof setTimeout> | null = null
   let pinning = Promise.resolve('')
-  const GRACE_MS = 15_000 // a disconnected session may come back within this
+  // A disconnected session may come back within this before it is reported asleep. A daemon
+  // restart after a Claude Code update takes ~20-30 s before all sessions are back.
+  const GRACE_MS = Number(process.env.TELEGRAM_RELAY_GRACE_MS) || 60_000
   const gone = new Map<string, { timer: ReturnType<typeof setTimeout>, slot: number, wasActive: boolean }>() // by sessionId
   const MODELS = (process.env.TELEGRAM_MODELS ?? 'opus=opus,sonnet=sonnet,haiku=haiku')
     .split(',').map(e => e.trim()).filter(Boolean)
