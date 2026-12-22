@@ -1,7 +1,8 @@
-// E2E test: with tabs (TELEGRAM_TOPICS=1) a message in the general chat opens a new session (as /new
-// with that text), and the session gets it once it connects. Commands, replies and tab messages still
-// reach the open session. A file, photo or forward without words is held until the request follows
-// (or TELEGRAM_BARE_WAIT_MS passes), then opens one session with both. Mock Bot API and fake sessions in a temporary state dir (never a real bot).
+// E2E test: with tabs (TELEGRAM_TOPICS=1) a message in the general chat asks which session it is for;
+// "+ New session" opens one (as /new with that text) that gets it once it connects, a session button
+// hands it to that session, and what is sent while the question is open goes along. Commands, replies
+// and tab messages still reach the open session. A file, photo or forward without words is held until
+// the request follows (or TELEGRAM_BARE_WAIT_MS passes), then both are asked about once. Mock Bot API and fake sessions in a temporary state dir (never a real bot).
 // Usage: bun run tests/relay-general-new.ts "$PWD/relay.ts"
 import { spawn } from 'child_process'
 import { createHash } from 'crypto'
@@ -95,6 +96,16 @@ const of = (m: string) => calls.filter(c => c.method === m)
 const topicsFile = () => existsSync(join(dir, 'relay-topics.json')) ? JSON.parse(readFileSync(join(dir, 'relay-topics.json'), 'utf8')) : {}
 const sleepFile = () => existsSync(join(dir, 'relay-sleeping.json')) ? JSON.parse(readFileSync(join(dir, 'relay-sleeping.json'), 'utf8')) : {}
 
+// Tap a button on the latest "Which session is this for?" question.
+const pickers = () => of('sendMessage').filter(c => c.body.text === 'Which session is this for?')
+const tap = async (choice: string | number) => {
+  const n = pickers().length
+  await wait(() => pickers().length >= n && n > 0)
+  const q = pickers().at(-1)!
+  const msgId = 5000 + calls.filter(c => c.method === 'sendMessage').indexOf(q) // mock hands out ids in order
+  queue.push({ callback_query: { id: `cb${mid++}`, from, chat_instance: 'x', data: `relay:pick:${choice}`,
+    message: { message_id: msgId, date: 0, chat, from: bot, text: q.body.text } } })
+}
 const newRuns = () => existsSync(join(dir, 'new-ran')) ? readFileSync(join(dir, 'new-ran'), 'utf8').trim().split('\n') : []
 
 try {
@@ -112,8 +123,15 @@ try {
   check('tab, /status and a reply reach the open session', ['in my tab', '/status', 'reply to a script'].every(t => a.got.includes(t)), a.got)
   check('no new session for those', newRuns().length === 0, newRuns())
 
-  // 2. A plain message in the general chat opens a new session.
+  // 2. A plain message in the general chat asks first; "+ New session" opens one.
   say('#plan write a plan')
+  await wait(() => pickers().length === 1)
+  await Bun.sleep(300)
+  check('a plain message opens nothing by itself', newRuns().length === 0 && !a.got.some(t => t.includes('write a plan')), [newRuns(), a.got])
+  check('the question lists the open session and "+ New session"',
+    JSON.stringify(pickers()[0].body.reply_markup.inline_keyboard.map((r: any) => r[0].callback_data)) === JSON.stringify([`relay:pick:${a.pid}`, 'relay:pick:new']),
+    pickers()[0].body.reply_markup)
+  await tap('new')
   await wait(() => newRuns().length > 0)
   check('new session started on the default model', newRuns()[0] === 'test-model', newRuns())
   check('"Opening a new session" said', of('sendMessage').some(c => String(c.body.text).startsWith('Opening a new session')), of('sendMessage').map(c => c.body.text))
@@ -135,8 +153,11 @@ try {
   await Bun.sleep(500)
   check('no session opened for the photo alone (yet)', newRuns().length === 1, newRuns())
   say('what is this?')
+  await wait(() => pickers().length === 2)
+  await Bun.sleep(1500) // past the wait: no second question, nothing opened
+  check('one question for photo + question', pickers().length === 2 && newRuns().length === 1, [pickers().length, newRuns()])
+  await tap('new')
   await wait(() => newRuns().length > 1)
-  await Bun.sleep(1500) // past the wait: nothing extra may open
   check('one new session for photo + question', newRuns().length === 2, newRuns())
   const c = await connect('cccc')
   await wait(() => c.got.length > 0)
@@ -147,6 +168,8 @@ try {
   queue.push({ message: { message_id: mid++, date: 0, chat, from, text: 'their mail', forward_origin: { type: 'hidden_user', date: 0, sender_user_name: 'X' } } })
   await Bun.sleep(400)
   say('reply to this')
+  await wait(() => pickers().length === 3)
+  await tap('new')
   await wait(() => newRuns().length > 2)
   const d = await connect('dddd')
   await wait(() => d.got.length > 1)
@@ -155,7 +178,9 @@ try {
   // 6. A photo with no question after it opens a session alone once the wait is over.
   photo()
   await Bun.sleep(700)
-  check('still waiting', newRuns().length === 3, newRuns())
+  check('still waiting', pickers().length === 3, pickers().length)
+  await wait(() => pickers().length === 4)
+  await tap('new')
   await wait(() => newRuns().length > 3)
   const e = await connect('eeee')
   await wait(() => e.got.length > 0)
@@ -165,18 +190,54 @@ try {
   photo(); photo()
   await Bun.sleep(300)
   say('#inv check these')
+  await wait(() => pickers().length === 5)
+  await tap('new')
   await wait(() => newRuns().length > 4)
   const f = await connect('ffff')
   await wait(() => f.got.length > 2 && f.topic > 0)
   check('album then the question, without the #name', JSON.stringify(f.got) === JSON.stringify(['[photo]', '[photo]', 'check these']), f.got)
   check('session named from #name', of('createForumTopic').some(c => String(c.body.name).includes('inv')), of('createForumTopic').map(c => c.body.name))
 
-  // 8. A voice note is the request itself: no waiting.
+  // 8. A voice note is the request itself: asked about at once, no waiting.
   queue.push({ message: { message_id: mid++, date: 0, chat, from, voice: { file_id: 'v1', file_unique_id: 'v1', duration: 2 } } })
-  await wait(() => newRuns().length > 5, 1000)
-  check('voice note opens a session at once', newRuns().length === 6, newRuns())
+  await wait(() => pickers().length === 6, 1000)
+  check('voice note asked about at once', pickers().length === 6, pickers().length)
+  await tap('new')
+  await wait(() => newRuns().length > 5)
+  check('and a tap opens its session', newRuns().length === 6, newRuns())
+  await connect('gggg')
 
   check('nothing reached the first session', a.got.length === 3, a.got)
+
+  // 9. A session button hands the message, and what followed while the question was open, to that
+  //    session: one question for all of it, no new session.
+  say('for the first one')
+  await wait(() => pickers().length === 7)
+  photo()
+  say('and this too')
+  await Bun.sleep(500)
+  check('follow-ups join the open question', pickers().length === 7, pickers().length)
+  await tap(a.pid)
+  await wait(() => a.got.length >= 6)
+  check('the session got all three, in order', JSON.stringify(a.got.slice(3)) === JSON.stringify(['for the first one', '[photo]', 'and this too']), a.got)
+  check('no new session for it', newRuns().length === 6, newRuns())
+
+  // 10. Text first, then a screenshot, then "+ New session": one session gets both.
+  say('look at this')
+  await wait(() => pickers().length === 8)
+  photo()
+  await Bun.sleep(300)
+  await tap('new')
+  await wait(() => newRuns().length > 6)
+  const h = await connect('hhhh')
+  await wait(() => h.got.length > 1)
+  check('new session got the text and the screenshot', JSON.stringify(h.got) === JSON.stringify(['look at this', '[photo]']), h.got)
+
+  // 11. A second tap on an answered question does nothing.
+  const before = [a.got.length, newRuns().length]
+  await tap('new')
+  await Bun.sleep(500)
+  check('second tap: nothing more', a.got.length === before[0] && newRuns().length === before[1], [a.got, newRuns()])
 } finally {
   relay.kill(); procs.forEach(p => p.kill()); server.stop(true)
   console.log(failed ? `${failed} FAILED` : 'ALL PASS')

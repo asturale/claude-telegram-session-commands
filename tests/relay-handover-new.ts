@@ -104,8 +104,8 @@ try {
   const a = await connect('aaaa')
   await wait(() => a.topic > 0)
 
-  // A message in the general chat opens a new session; the relay holds it until that session connects.
-  say('open the window')
+  // /new with a prompt opens a new session; the relay holds the prompt until that session connects.
+  say('/new open the window')
   await wait(() => newRuns().length > 0)
   check('new session started', newRuns().length === 1, newRuns())
 
