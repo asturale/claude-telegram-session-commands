@@ -1081,7 +1081,7 @@ async function runRelay(): Promise<void> {
     pendingPick.set(key, { updates: [...updates], open })
     if (pendingPick.size > 100) pendingPick.delete(pendingPick.keys().next().value!) // never tapped
   }
-  const gathering = () => pickGather && pickGather.until > Date.now() ? pendingPick.get(pickGather.key) : undefined
+  const gathering = (chat: string) => pickGather && pickGather.until > Date.now() && pickGather.key.startsWith(`${chat}:`) ? pendingPick.get(pickGather.key) : undefined
   const askGeneral = async (chat: string, updates: Update[], open = (us: Update[]) => openNew(chat, us)) => {
     const sent = await api.sendMessage(chat, 'Which session is this for?', {
       reply_parameters: { message_id: updates.at(-1)!.message!.message_id, allow_sending_without_reply: true },
@@ -1864,7 +1864,7 @@ async function runRelay(): Promise<void> {
       const chat = String(m.chat.id)
       // A voice or video note is the request itself (server.ts transcribes it).
       const bare = !!m.forward_origin || (m.text == null && !m.caption && !m.voice && !m.video_note)
-      const g = gathering()
+      const g = gathering(chat)
       if (g) {
         g.updates.push(u)
         void api.setMessageReaction(chat, m.message_id, [{ type: 'emoji', emoji: '👀' }]).catch(() => {})
