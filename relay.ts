@@ -59,7 +59,8 @@
  * tab (a topic in the private chat) of its own: messages typed there go to it,
  * it sends into it, a fork keeps it, /close deletes it, a sleeper keeps it
  * (a message there resumes it and is handed over; /close there drops it).
- * A plain message in the main chat then opens a new session (as /new <text>).
+ * A plain message in the main chat then asks which session it is for, with a
+ * "+ New session" button (as /new <text>): only /new opens one unasked.
  * TELEGRAM_TOPICS=0 turns topic mode off for the bot again.
  * Names are kept per conversation in session-names.json, so scripts (such as a
  * /resume picker) can show them too, and carry over to a session's replacement.
@@ -442,7 +443,8 @@ async function runRelay(): Promise<void> {
   let exiting = false
   const owners = new Map<string, number>(restart?.owners ?? []) // `${chat}:${message_id}` → client pid
   const pendingNew = new Map<string, { prompt: string, update?: Update }>() // `${chat}:${message_id}` →
-  const pendingPick = new Map<string, Update>() // picker `${chat}:${message_id}` → the reply waiting for a session
+  // picker `${chat}:${message_id}` → the messages waiting for a session, and how "+ New session" opens one for them
+  const pendingPick = new Map<string, { updates: Update[], open?: (us: Update[]) => Promise<void> }>()
   let waiting: Update[] = []
   let waitTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -1038,18 +1040,56 @@ async function runRelay(): Promise<void> {
     bareHeld = null
     const q = request?.message
     const held = h.updates
-    // One photo or file and a plain question: the question becomes its caption, one message.
-    if (q?.text != null && held.length === 1 && !held[0].message!.forward_origin) {
-      return newMenu(h.chat, q.text, held[0])
-    }
-    // "/new #name"-style name in front of the question: it names the session whichever message goes first.
-    const tag = /^#\S+\s*/.exec(q?.text ?? '')?.[0] ?? ''
-    const ask = request ? [tag ? { ...request, message: { ...q, text: q!.text!.slice(tag.length) } } as Update : request] : []
     // Forwards after the question (server.ts bundles them with it), files and photos before it.
-    const [first, ...rest] = held.some(x => x.message!.forward_origin) ? [...ask, ...held] : [...held, ...ask]
-    const p = newMenu(h.chat, tag + (first.message!.text ?? first.message!.caption ?? ''), first)
-    opening?.updates.push(...rest) // startNew has set `opening` before newMenu's first await
+    const fwd = held.some(x => x.message!.forward_origin)
+    const order = (ask: Update[]) => fwd ? [...ask, ...held] : [...held, ...ask]
+    const all = order(request ? [request] : [])
+    await askGeneral(h.chat, all, async us => {
+      const extra = us.slice(all.length) // sent while the picker was open
+      // One photo or file and a plain question: the question becomes its caption, one message.
+      if (q?.text != null && held.length === 1 && !fwd) return openNew(h.chat, [{ ...held[0], message: { ...held[0].message, caption: q.text } } as Update, ...extra])
+      // "/new #name"-style name in front of the question: it names the session whichever message goes first.
+      const tag = /^#\S+\s*/.exec(q?.text ?? '')?.[0] ?? ''
+      const ask = request ? [tag ? { ...request, message: { ...q, text: q!.text!.slice(tag.length) } } as Update : request] : []
+      await openNew(h.chat, [...order(ask), ...extra], tag)
+    })
+  }
+
+  // Opens a session for messages from the general chat: the first is its prompt, the rest follow it.
+  const openNew = async (chat: string, us: Update[], tag = '') => {
+    const [first, ...rest] = us
+    const before = opening
+    const p = newMenu(chat, tag + (first.message!.text ?? first.message!.caption ?? ''), first)
+    // startNew has set `opening` before newMenu's first await.
+    // shortcut: with TELEGRAM_NEW_MODEL_MENU the rest is dropped; hold it in pendingNew if that is ever used with tabs.
+    if (opening !== before) opening?.updates.push(...rest)
     await p
+  }
+
+  // Only /new opens a session: anything else in the general chat asks which session it is for.
+  // Messages sent there while that question is open (PICK_GATHER_MS) join it.
+  // shortcut: only the latest picker gathers; an older untapped one keeps what it had.
+  const PICK_GATHER_MS = 60_000
+  let pickGather: { key: string, until: number } | null = null
+  const pickKeyboard = () => ({
+    inline_keyboard: [
+      ...clients.filter(x => !x.replaced && !x.closing).map(x => [{ text: `${x === active ? '● ' : ''}${label(x)}`, callback_data: `relay:pick:${x.pid}` }]),
+      ...(NEW_CMD ? [[{ text: '+ New session', callback_data: 'relay:pick:new' }]] : []),
+    ],
+  })
+  const keepPick = (key: string, updates: Update[], open?: (us: Update[]) => Promise<void>) => {
+    pendingPick.set(key, { updates: [...updates], open })
+    if (pendingPick.size > 100) pendingPick.delete(pendingPick.keys().next().value!) // never tapped
+  }
+  const gathering = () => pickGather && pickGather.until > Date.now() ? pendingPick.get(pickGather.key) : undefined
+  const askGeneral = async (chat: string, updates: Update[], open = (us: Update[]) => openNew(chat, us)) => {
+    const sent = await api.sendMessage(chat, 'Which session is this for?', {
+      reply_parameters: { message_id: updates.at(-1)!.message!.message_id, allow_sending_without_reply: true },
+      reply_markup: pickKeyboard(),
+    }).catch(() => null)
+    if (!sent) return open(updates) // Telegram refused the question: a new session beats losing the message
+    keepPick(`${chat}:${sent.message_id}`, updates, open)
+    pickGather = { key: `${chat}:${sent.message_id}`, until: Date.now() + PICK_GATHER_MS }
   }
 
   // /close and ✕: a session whose server.ts has the close_check tool is asked
@@ -1674,14 +1714,14 @@ async function runRelay(): Promise<void> {
         const key = `${chat}:${msgId}`
         const held = pendingPick.get(key)
         pendingPick.delete(key)
-        if (!held?.message) {
+        if (!held?.updates.length) {
           await answer('Already handled.')
           break
         }
         if (arg === 'new') {
           await answer()
           await edit('→ New session.')
-          await newMenu(chat, held.message.text ?? '', held)
+          await (held.open ?? (us => openNew(chat, us)))(held.updates)
           break
         }
         if (!c) {
@@ -1690,7 +1730,7 @@ async function runRelay(): Promise<void> {
           break
         }
         if (REPLY_SWITCHES) setActive(c)
-        deliver(c, held)
+        for (const x of held.updates) deliver(c, x)
         await answer(`Sent to ${label(c)}`)
         await edit(`→ Sent to ${label(c)}.`)
         break
@@ -1804,16 +1844,10 @@ async function runRelay(): Promise<void> {
       if (r.from?.is_bot && live.length > 1 && m.chat.type === 'private' && owner(m.from?.id)) {
         const sent = await api.sendMessage(m.chat.id, 'That message did not come from a session. Which session is your reply for?', {
           reply_parameters: { message_id: m.message_id },
-          reply_markup: {
-            inline_keyboard: [
-              ...live.map(x => [{ text: `${x === active ? '● ' : ''}${label(x)}`, callback_data: `relay:pick:${x.pid}` }]),
-              ...(NEW_CMD ? [[{ text: '+ New session', callback_data: 'relay:pick:new' }]] : []),
-            ],
-          },
+          reply_markup: pickKeyboard(),
         }).catch(() => null)
         if (sent) {
-          pendingPick.set(`${m.chat.id}:${sent.message_id}`, u)
-          if (pendingPick.size > 100) pendingPick.delete(pendingPick.keys().next().value!) // never tapped
+          keepPick(`${m.chat.id}:${sent.message_id}`, [u])
           return
         }
       }
@@ -1824,15 +1858,19 @@ async function runRelay(): Promise<void> {
       return
     }
     // With tabs, a message in the general chat (not in a tab, no reply, no command
-    // for the session) opens a new session, as /new with that text would.
+    // for the session) asks which session it is for, "+ New session" included.
     if (TOPICS && NEW_CMD && m && !m.message_thread_id && !m.reply_to_message && m.chat.type === 'private' &&
       owner(m.from?.id) && !(m.text ?? m.caption ?? '').startsWith('/')) {
       const chat = String(m.chat.id)
       // A voice or video note is the request itself (server.ts transcribes it).
       const bare = !!m.forward_origin || (m.text == null && !m.caption && !m.voice && !m.video_note)
-      if (bare && BARE_WAIT_MS > 0 && !NEW_MODEL_MENU && DEFAULT_MODEL) holdBare(chat, u)
+      const g = gathering()
+      if (g) {
+        g.updates.push(u)
+        void api.setMessageReaction(chat, m.message_id, [{ type: 'emoji', emoji: '👀' }]).catch(() => {})
+      } else if (bare && BARE_WAIT_MS > 0 && !NEW_MODEL_MENU && DEFAULT_MODEL) holdBare(chat, u)
       else if (bareHeld) await releaseBare(u)
-      else await newMenu(chat, m.text ?? m.caption ?? '', u)
+      else await askGeneral(chat, [u])
       return
     }
     if (active) {

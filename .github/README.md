@@ -263,13 +263,16 @@ Bot API itself.
   resume button instead), and `/close` there drops it and its tab at once. Deleting a tab in Telegram closes its session as
   `/close` would (Telegram tells a bot nothing, so the relay renames each tab
   to its own name every 5 minutes, which shows nothing, and notices within that
-  time). A plain message in the main chat (not a command,
-  not a reply) opens a new session with that text, as `/new <text>` would; with
-  `TELEGRAM_NEW_CMD` unset it goes to the active session instead. A file,
-  photo or forward without words of its own there gets 👀 and waits for the
+  time). Only `/new` opens a session: a plain message in the main chat (not a
+  command, not a reply) gets "Which session is this for?" with a button per
+  open session and "+ New session" (as `/new <text>` would); with
+  `TELEGRAM_NEW_CMD` unset it goes to the active session instead. What you send
+  there while that question is open (60 s) goes along with your choice. A file,
+  photo or forward without words of its own gets 👀 and waits for the
   request that usually follows (`TELEGRAM_BARE_WAIT_MS`, 60 s; `0` = don't
-  wait): one session then opens with both, a single photo or file with your
-  text as its caption. With no request in time it opens a session alone. With
+  wait): both are then asked about once, and a new session gets a single photo
+  or file with your text as its caption. With no request in time it is asked
+  about alone. With
   `TELEGRAM_BUSY_CMD` (`scripts/claude-tg-busy`: the conversation ids of busy
   sessions, one per line) the relay keeps "typing…" going in the tab of every
   session that is working, and puts ⚙️ in front of the tab's name once a turn
