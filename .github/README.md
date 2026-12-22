@@ -265,7 +265,11 @@ Bot API itself.
   to its own name every 5 minutes, which shows nothing, and notices within that
   time). A plain message in the main chat (not a command,
   not a reply) opens a new session with that text, as `/new <text>` would; with
-  `TELEGRAM_NEW_CMD` unset it goes to the active session instead. With
+  `TELEGRAM_NEW_CMD` unset it goes to the active session instead. A file,
+  photo or forward without words of its own there gets 👀 and waits for the
+  request that usually follows (`TELEGRAM_BARE_WAIT_MS`, 60 s; `0` = don't
+  wait): one session then opens with both, a single photo or file with your
+  text as its caption. With no request in time it opens a session alone. With
   `TELEGRAM_BUSY_CMD` (`scripts/claude-tg-busy`: the conversation ids of busy
   sessions, one per line) the relay keeps "typing…" going in the tab of every
   session that is working, and puts ⚙️ in front of the tab's name once a turn
