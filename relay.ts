@@ -1017,6 +1017,39 @@ async function runRelay(): Promise<void> {
     if (sent && (prompt || update)) pendingNew.set(`${chat}:${sent.message_id}`, { prompt, update })
   }
 
+  // With tabs, a file, photo or forward without words of its own in the general chat
+  // is held: the request usually follows it. The first own message within BARE_WAIT_MS
+  // opens one session with both; without one, the held messages open it alone.
+  // shortcut: held messages are lost if the relay restarts within the wait; keep them in relay-restart.json if that bites.
+  const BARE_WAIT_MS = Number(process.env.TELEGRAM_BARE_WAIT_MS ?? 60_000)
+  let bareHeld: { chat: string, updates: Update[], timer: ReturnType<typeof setTimeout> } | null = null
+  const holdBare = (chat: string, u: Update) => {
+    if (bareHeld) clearTimeout(bareHeld.timer)
+    else {
+      bareHeld = { chat, updates: [], timer: undefined! }
+      void api.setMessageReaction(chat, u.message!.message_id, [{ type: 'emoji', emoji: '👀' }]).catch(() => {})
+    }
+    bareHeld.updates.push(u)
+    bareHeld.timer = setTimeout(() => void releaseBare(), BARE_WAIT_MS)
+  }
+  const releaseBare = async (request?: Update) => {
+    const h = bareHeld!
+    clearTimeout(h.timer)
+    bareHeld = null
+    const q = request?.message
+    const held = h.updates
+    // One photo or file and a plain question: the question becomes its caption, one message.
+    if (q?.text != null && !q.forward_origin && held.length === 1 && !held[0].message!.forward_origin) {
+      return newMenu(h.chat, q.text, held[0])
+    }
+    // Forwards after the question (server.ts bundles them with it), files and photos before it.
+    const ask = request ? [request] : []
+    const [first, ...rest] = held.some(x => x.message!.forward_origin) ? [...ask, ...held] : [...held, ...ask]
+    const p = newMenu(h.chat, first.message!.text ?? first.message!.caption ?? '', first)
+    opening?.updates.push(...rest) // startNew has set `opening` before newMenu's first await
+    await p
+  }
+
   // /close and ✕: a session whose server.ts has the close_check tool is asked
   // first whether it is done. "yes" closes it; "no", "unsure" or no answer
   // within CLOSE_ASK_MS asks the owner. Older sessions: a plain yes/no question.
@@ -1792,7 +1825,11 @@ async function runRelay(): Promise<void> {
     // for the session) opens a new session, as /new with that text would.
     if (TOPICS && NEW_CMD && m && !m.message_thread_id && !m.reply_to_message && m.chat.type === 'private' &&
       owner(m.from?.id) && !(m.text ?? m.caption ?? '').startsWith('/')) {
-      await newMenu(String(m.chat.id), m.text ?? m.caption ?? '', u)
+      const chat = String(m.chat.id)
+      const bare = !!m.forward_origin || (m.text == null && !m.caption)
+      if (bare && BARE_WAIT_MS > 0 && !NEW_MODEL_MENU && DEFAULT_MODEL) holdBare(chat, u)
+      else if (bareHeld) await releaseBare(u)
+      else await newMenu(chat, m.text ?? m.caption ?? '', u)
       return
     }
     if (active) {
