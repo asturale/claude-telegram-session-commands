@@ -1039,13 +1039,15 @@ async function runRelay(): Promise<void> {
     const q = request?.message
     const held = h.updates
     // One photo or file and a plain question: the question becomes its caption, one message.
-    if (q?.text != null && !q.forward_origin && held.length === 1 && !held[0].message!.forward_origin) {
+    if (q?.text != null && held.length === 1 && !held[0].message!.forward_origin) {
       return newMenu(h.chat, q.text, held[0])
     }
+    // "/new #name"-style name in front of the question: it names the session whichever message goes first.
+    const tag = /^#\S+\s*/.exec(q?.text ?? '')?.[0] ?? ''
+    const ask = request ? [tag ? { ...request, message: { ...q, text: q!.text!.slice(tag.length) } } as Update : request] : []
     // Forwards after the question (server.ts bundles them with it), files and photos before it.
-    const ask = request ? [request] : []
     const [first, ...rest] = held.some(x => x.message!.forward_origin) ? [...ask, ...held] : [...held, ...ask]
-    const p = newMenu(h.chat, first.message!.text ?? first.message!.caption ?? '', first)
+    const p = newMenu(h.chat, tag + (first.message!.text ?? first.message!.caption ?? ''), first)
     opening?.updates.push(...rest) // startNew has set `opening` before newMenu's first await
     await p
   }
@@ -1826,7 +1828,8 @@ async function runRelay(): Promise<void> {
     if (TOPICS && NEW_CMD && m && !m.message_thread_id && !m.reply_to_message && m.chat.type === 'private' &&
       owner(m.from?.id) && !(m.text ?? m.caption ?? '').startsWith('/')) {
       const chat = String(m.chat.id)
-      const bare = !!m.forward_origin || (m.text == null && !m.caption)
+      // A voice or video note is the request itself (server.ts transcribes it).
+      const bare = !!m.forward_origin || (m.text == null && !m.caption && !m.voice && !m.video_note)
       if (bare && BARE_WAIT_MS > 0 && !NEW_MODEL_MENU && DEFAULT_MODEL) holdBare(chat, u)
       else if (bareHeld) await releaseBare(u)
       else await newMenu(chat, m.text ?? m.caption ?? '', u)

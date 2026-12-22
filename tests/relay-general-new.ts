@@ -160,6 +160,22 @@ try {
   const e = await connect('eeee')
   await wait(() => e.got.length > 0)
   check('after the wait: a session with the photo alone', JSON.stringify(e.got) === JSON.stringify(['[photo]']), e.got)
+
+  // 7. An album and "#name question": photos first, then the question; the session gets the name.
+  photo(); photo()
+  await Bun.sleep(300)
+  say('#inv check these')
+  await wait(() => newRuns().length > 4)
+  const f = await connect('ffff')
+  await wait(() => f.got.length > 2 && f.topic > 0)
+  check('album then the question, without the #name', JSON.stringify(f.got) === JSON.stringify(['[photo]', '[photo]', 'check these']), f.got)
+  check('session named from #name', of('createForumTopic').some(c => String(c.body.name).includes('inv')), of('createForumTopic').map(c => c.body.name))
+
+  // 8. A voice note is the request itself: no waiting.
+  queue.push({ message: { message_id: mid++, date: 0, chat, from, voice: { file_id: 'v1', file_unique_id: 'v1', duration: 2 } } })
+  await wait(() => newRuns().length > 5, 1000)
+  check('voice note opens a session at once', newRuns().length === 6, newRuns())
+
   check('nothing reached the first session', a.got.length === 3, a.got)
 } finally {
   relay.kill(); procs.forEach(p => p.kill()); server.stop(true)
