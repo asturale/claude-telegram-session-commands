@@ -99,7 +99,9 @@ process.on('uncaughtException', err => {
 // Strict: no bare yes/no (conversational), no prefix/suffix chatter.
 const PERMISSION_REPLY_RE = /^\s*(y|yes|n|no)\s+([a-km-z]{5})\s*$/i
 
-const bot = new Bot(TOKEN)
+// TELEGRAM_API_ROOT: a self-hosted stand-in for the Bot API instead of api.telegram.org.
+const API_ROOT = (process.env.TELEGRAM_API_ROOT ?? 'https://api.telegram.org').replace(/\/+$/, '')
+const bot = new Bot(TOKEN, { client: { apiRoot: API_ROOT } })
 let botUsername = ''
 
 type PendingEntry = {
@@ -912,7 +914,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         const file_id = args.file_id as string
         const file = await bot.api.getFile(file_id)
         if (!file.file_path) throw new Error('Telegram returned no file_path — file may have expired')
-        const url = `https://api.telegram.org/file/bot${TOKEN}/${file.file_path}`
+        const url = `${API_ROOT}/file/bot${TOKEN}/${file.file_path}`
         const res = await fetch(url)
         if (!res.ok) throw new Error(`download failed: HTTP ${res.status}`)
         const buf = Buffer.from(await res.arrayBuffer())
@@ -1541,7 +1543,7 @@ function rememberAnswers(chat_id: string, message_id: number, labels: string[]):
 async function downloadToInbox(file_id: string): Promise<string> {
   const file = await bot.api.getFile(file_id)
   if (!file.file_path) throw new Error('Telegram returned no file_path')
-  const res = await fetch(`https://api.telegram.org/file/bot${TOKEN}/${file.file_path}`)
+  const res = await fetch(`${API_ROOT}/file/bot${TOKEN}/${file.file_path}`)
   if (!res.ok) throw new Error(`download failed: HTTP ${res.status}`)
   const ext = (file.file_path.split('.').pop() ?? '').replace(/[^a-zA-Z0-9]/g, '') || 'bin'
   const uniqueId = (file.file_unique_id ?? '').replace(/[^a-zA-Z0-9_-]/g, '') || 'dl'
@@ -1717,7 +1719,7 @@ bot.on('message:photo', async ctx => {
     try {
       const file = await ctx.api.getFile(best.file_id)
       if (!file.file_path) return undefined
-      const url = `https://api.telegram.org/file/bot${TOKEN}/${file.file_path}`
+      const url = `${API_ROOT}/file/bot${TOKEN}/${file.file_path}`
       const res = await fetch(url)
       const buf = Buffer.from(await res.arrayBuffer())
       const ext = file.file_path.split('.').pop() ?? 'jpg'

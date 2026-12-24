@@ -23,6 +23,14 @@ if [ -f "$HOME/.config/claude-tg.env" ]; then set -a; . "$HOME/.config/claude-tg
 
 CHANNEL="plugin:telegram@claude-plugins-official"
 TG_DIR="${TELEGRAM_STATE_DIR:-$HOME/.claude/channels/telegram}"
+# Sessions take their environment from the daemon, not from us: a relay on another state dir
+# (a second bot, or a self-hosted Bot API) hands that dir to the sessions it starts.
+# Usage: --settings "$(tg_settings '<extra JSON members>')"
+tg_settings() {
+  local m=("$@")
+  [ "$TG_DIR" != "$HOME/.claude/channels/telegram" ] && m+=("\"env\":{\"TELEGRAM_STATE_DIR\":\"$TG_DIR\"}")
+  local IFS=,; printf '{%s}' "${m[*]}"
+}
 CLAUDE_TG_STATE="$HOME/.local/state/claude-tg"
 CLAUDE_TG_QUIT="$CLAUDE_TG_STATE/quit"         # stops claude-tg-loop.sh
 mkdir -p "$CLAUDE_TG_STATE/sessions"

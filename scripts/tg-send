@@ -14,6 +14,10 @@ token = os.environ.get("TELEGRAM_BOT_TOKEN") or next(
     l.split("=", 1)[1].strip() for l in (STATE / ".env").read_text().splitlines()
     if l.startswith("TELEGRAM_BOT_TOKEN="))
 chat_id = json.loads((STATE / "access.json").read_text())["allowFrom"][0]
+env_file = (STATE / ".env").read_text().splitlines() if (STATE / ".env").exists() else []
+api_root = (os.environ.get("TELEGRAM_API_ROOT") or next(
+    (l.split("=", 1)[1].strip() for l in env_file if l.startswith("TELEGRAM_API_ROOT=")), "")
+    or "https://api.telegram.org").rstrip("/")
 
 text = " ".join(sys.argv[1:]) if len(sys.argv) > 1 else sys.stdin.read()
 text = text.strip() or "(empty message)"
@@ -38,7 +42,7 @@ except (OSError, ValueError, KeyError, TypeError, AttributeError):
 def send(chunk, thread):
     params = {"chat_id": chat_id, "text": chunk, **({"message_thread_id": thread} if thread else {})}
     data = urllib.parse.urlencode(params).encode()
-    urllib.request.urlopen(f"https://api.telegram.org/bot{token}/sendMessage", data, timeout=20).read()
+    urllib.request.urlopen(f"{api_root}/bot{token}/sendMessage", data, timeout=20).read()
 
 
 for i in range(0, len(text), 4000):
