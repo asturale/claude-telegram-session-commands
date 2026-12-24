@@ -36,10 +36,19 @@ const ENV_FILE = join(STATE_DIR, '.env')
 try {
   // Token is a credential — lock to owner. No-op on Windows (would need ACLs).
   chmodSync(ENV_FILE, 0o600)
+  const dotenv: Record<string, string> = {}
   for (const line of readFileSync(ENV_FILE, 'utf8').split('\n')) {
     const m = line.match(/^(\w+)=(.*)$/)
-    if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2]
+    if (m) dotenv[m[1]] = m[2]
   }
+  // A token in .env comes with its API root (none: api.telegram.org), so a token or root
+  // inherited from another bot's environment is never mixed with this state dir's.
+  if (dotenv.TELEGRAM_BOT_TOKEN) {
+    process.env.TELEGRAM_BOT_TOKEN = dotenv.TELEGRAM_BOT_TOKEN
+    if (dotenv.TELEGRAM_API_ROOT) process.env.TELEGRAM_API_ROOT = dotenv.TELEGRAM_API_ROOT
+    else delete process.env.TELEGRAM_API_ROOT
+  }
+  for (const [k, v] of Object.entries(dotenv)) if (process.env[k] === undefined) process.env[k] = v
 } catch {}
 
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN

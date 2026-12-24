@@ -10,14 +10,15 @@ import json, os, sys, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
 STATE = Path(os.environ.get("TELEGRAM_STATE_DIR") or Path.home() / ".claude/channels/telegram")
-token = os.environ.get("TELEGRAM_BOT_TOKEN") or next(
-    l.split("=", 1)[1].strip() for l in (STATE / ".env").read_text().splitlines()
-    if l.startswith("TELEGRAM_BOT_TOKEN="))
-chat_id = json.loads((STATE / "access.json").read_text())["allowFrom"][0]
 env_file = (STATE / ".env").read_text().splitlines() if (STATE / ".env").exists() else []
-api_root = (os.environ.get("TELEGRAM_API_ROOT") or next(
-    (l.split("=", 1)[1].strip() for l in env_file if l.startswith("TELEGRAM_API_ROOT=")), "")
-    or "https://api.telegram.org").rstrip("/")
+dotenv = dict(l.split("=", 1) for l in env_file if "=" in l and not l.startswith("#"))
+# Token and API root as a pair from the state dir's .env; the environment only when .env has no token.
+if dotenv.get("TELEGRAM_BOT_TOKEN"):
+    token, api_root = dotenv["TELEGRAM_BOT_TOKEN"].strip(), dotenv.get("TELEGRAM_API_ROOT", "").strip()
+else:
+    token, api_root = os.environ["TELEGRAM_BOT_TOKEN"], os.environ.get("TELEGRAM_API_ROOT", "")
+api_root = (api_root or "https://api.telegram.org").rstrip("/")
+chat_id = json.loads((STATE / "access.json").read_text())["allowFrom"][0]
 
 text = " ".join(sys.argv[1:]) if len(sys.argv) > 1 else sys.stdin.read()
 text = text.strip() or "(empty message)"

@@ -84,7 +84,7 @@ follow_cwd() {
     prep=$(claude-tg-mcp prepare "$wt"); rc=$?
     if [ "$rc" = 0 ]; then
       start_dir="$wt"
-      extra+=(--settings "$(head -1 <<<"$prep")")
+      settings+=("$(head -1 <<<"$prep")")
       prompt="$prompt This session starts in the worktree $wt you were working in: do not call EnterWorktree."
       lacks=$(sed -n 2p <<<"$prep")
       [ -n "$lacks" ] && prompt="$prompt MCP servers not loaded in this worktree session: ${lacks//,/, }. If you need one, ask the user to send /mcp in Telegram (a command of the Telegram plugin, not the /mcp of Claude Code) and then /reload."
@@ -160,7 +160,7 @@ case "$mode" in
       # PreToolUse allow) or not; a PermissionRequest hook answers that prompt,
       # so the session can still talk to the owner: only reply and react (they
       # reach only the allowlisted chats), and only without attachments.
-      extra+=(--settings "$(python3 -c 'import json,sys; print(json.dumps({"hooks": {"PermissionRequest": [{"matcher": "^mcp__plugin_telegram_telegram__(reply|react)$", "hooks": [{"type": "command", "command": sys.argv[1]}]}]}}))' \
+      settings+=("$(python3 -c 'import json,sys; print(json.dumps({"hooks": {"PermissionRequest": [{"matcher": "^mcp__plugin_telegram_telegram__(reply|react)$", "hooks": [{"type": "command", "command": sys.argv[1]}]}]}}))' \
         "$(dirname "$(readlink -f "$0")")/claude-tg-plan-allow")")
     fi
     # "/new /force <request>": the usage guard doesn't apply to the new session.
@@ -195,7 +195,19 @@ srv="${TELEGRAM_SESSION_PID:-$before}"
 [ -z "$adds" ] && [ -n "$srv" ] && printf '{"from": %s, "fresh": %s}\n' "$srv" "$([ "$mode" = clear ] && echo true || echo false)" > "$HANDOVER"
 # --channels is variadic: keep it before the other options, or it eats the prompt.
 [ -n "$effort" ] && extra+=(--effort "$effort")
-[ "$(tg_settings)" != "{}" ] && extra+=(--settings "$(tg_settings)")
+# One --settings with everything, deep-merged: a second flag must not replace the first.
+merged=$(python3 -c '
+import json, sys
+def merge(a, b):
+    for k, v in b.items():
+        if isinstance(v, dict) and isinstance(a.get(k), dict): merge(a[k], v)
+        elif isinstance(v, list) and isinstance(a.get(k), list): a[k] = a[k] + v
+        else: a[k] = v
+    return a
+out = {}
+for arg in sys.argv[1:]: merge(out, json.loads(arg))
+print(json.dumps(out))' "${settings[@]}" "$(tg_settings)") || { echo "bad settings: ${settings[*]}"; exit 1; }
+[ "$merged" != "{}" ] && extra+=(--settings "$merged")
 start() {
   out=$(cd "$start_dir" && claude --bg --channels "$CHANNEL" --name telegram --model "$model" \
       --permission-mode "$perm" "${extra[@]}" "$prompt" 2>&1)

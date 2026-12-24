@@ -23,6 +23,9 @@ if [ -f "$HOME/.config/claude-tg.env" ]; then set -a; . "$HOME/.config/claude-tg
 
 CHANNEL="plugin:telegram@claude-plugins-official"
 TG_DIR="${TELEGRAM_STATE_DIR:-$HOME/.claude/channels/telegram}"
+# The token and API root belong to a state dir and are read from its .env. Kept out of our
+# environment, so a daemon that one of us starts can't hand them to another bot's sessions.
+unset TELEGRAM_BOT_TOKEN TELEGRAM_API_ROOT
 # Sessions take their environment from the daemon, not from us: a relay on another state dir
 # (a second bot, or a self-hosted Bot API) hands that dir to the sessions it starts.
 # Usage: --settings "$(tg_settings '<extra JSON members>')"
