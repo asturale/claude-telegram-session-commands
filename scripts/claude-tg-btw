@@ -19,7 +19,7 @@ Task: $task"
 name="btw-$(date +%m%d-%H%M%S)"
 if out=$(claude --bg --name "$name" --model "$CLAUDE_TG_BTW_MODEL" \
       --permission-mode "$CLAUDE_TG_PERMISSION_MODE" \
-      --settings '{"enabledPlugins":{"telegram@claude-plugins-official":false}}' \
+      --settings "$(tg_settings '"enabledPlugins":{"telegram@claude-plugins-official":false}')" \
       "$prompt" 2>&1); then
   echo "$(date -Is) $name started: $out" >> "$LOG"
   tg-send "btw task started ($name). I'll report back when it's done."

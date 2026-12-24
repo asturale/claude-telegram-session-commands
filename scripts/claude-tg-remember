@@ -15,7 +15,7 @@ To remember: $note"
 
 name="remember-$(date +%m%d-%H%M%S)"
 if out=$(claude --bg --name "$name" --model "$CLAUDE_TG_REMEMBER_MODEL" --permission-mode acceptEdits \
-      --settings '{"enabledPlugins":{"telegram@claude-plugins-official":false}}' \
+      --settings "$(tg_settings '"enabledPlugins":{"telegram@claude-plugins-official":false}')" \
       "$prompt" 2>&1); then
   echo "$(date -Is) $name started: $out" >> "$LOG"
 else

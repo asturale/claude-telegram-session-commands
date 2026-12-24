@@ -36,10 +36,19 @@ const ENV_FILE = join(STATE_DIR, '.env')
 try {
   // Token is a credential — lock to owner. No-op on Windows (would need ACLs).
   chmodSync(ENV_FILE, 0o600)
+  const dotenv: Record<string, string> = {}
   for (const line of readFileSync(ENV_FILE, 'utf8').split('\n')) {
     const m = line.match(/^(\w+)=(.*)$/)
-    if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2]
+    if (m) dotenv[m[1]] = m[2]
   }
+  // A token in .env comes with its API root (none: api.telegram.org), so a token or root
+  // inherited from another bot's environment is never mixed with this state dir's.
+  if (dotenv.TELEGRAM_BOT_TOKEN) {
+    process.env.TELEGRAM_BOT_TOKEN = dotenv.TELEGRAM_BOT_TOKEN
+    if (dotenv.TELEGRAM_API_ROOT) process.env.TELEGRAM_API_ROOT = dotenv.TELEGRAM_API_ROOT
+    else delete process.env.TELEGRAM_API_ROOT
+  }
+  for (const [k, v] of Object.entries(dotenv)) if (process.env[k] === undefined) process.env[k] = v
 } catch {}
 
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN
@@ -99,7 +108,14 @@ process.on('uncaughtException', err => {
 // Strict: no bare yes/no (conversational), no prefix/suffix chatter.
 const PERMISSION_REPLY_RE = /^\s*(y|yes|n|no)\s+([a-km-z]{5})\s*$/i
 
-const bot = new Bot(TOKEN)
+// TELEGRAM_API_ROOT: a self-hosted stand-in for the Bot API instead of api.telegram.org.
+const API_ROOT = (process.env.TELEGRAM_API_ROOT ?? 'https://api.telegram.org').replace(/\/+$/, '')
+// The token travels in every URL: plain http only to this machine.
+if (!/^https:\/\/|^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/.test(API_ROOT)) {
+  process.stderr.write(`telegram channel: TELEGRAM_API_ROOT must be https, or http on localhost\n`)
+  process.exit(1)
+}
+const bot = new Bot(TOKEN, { client: { apiRoot: API_ROOT } })
 let botUsername = ''
 
 type PendingEntry = {
@@ -912,7 +928,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         const file_id = args.file_id as string
         const file = await bot.api.getFile(file_id)
         if (!file.file_path) throw new Error('Telegram returned no file_path — file may have expired')
-        const url = `https://api.telegram.org/file/bot${TOKEN}/${file.file_path}`
+        const url = `${API_ROOT}/file/bot${TOKEN}/${file.file_path}`
         const res = await fetch(url)
         if (!res.ok) throw new Error(`download failed: HTTP ${res.status}`)
         const buf = Buffer.from(await res.arrayBuffer())
@@ -1541,7 +1557,7 @@ function rememberAnswers(chat_id: string, message_id: number, labels: string[]):
 async function downloadToInbox(file_id: string): Promise<string> {
   const file = await bot.api.getFile(file_id)
   if (!file.file_path) throw new Error('Telegram returned no file_path')
-  const res = await fetch(`https://api.telegram.org/file/bot${TOKEN}/${file.file_path}`)
+  const res = await fetch(`${API_ROOT}/file/bot${TOKEN}/${file.file_path}`)
   if (!res.ok) throw new Error(`download failed: HTTP ${res.status}`)
   const ext = (file.file_path.split('.').pop() ?? '').replace(/[^a-zA-Z0-9]/g, '') || 'bin'
   const uniqueId = (file.file_unique_id ?? '').replace(/[^a-zA-Z0-9_-]/g, '') || 'dl'
@@ -1717,11 +1733,12 @@ bot.on('message:photo', async ctx => {
     try {
       const file = await ctx.api.getFile(best.file_id)
       if (!file.file_path) return undefined
-      const url = `https://api.telegram.org/file/bot${TOKEN}/${file.file_path}`
+      const url = `${API_ROOT}/file/bot${TOKEN}/${file.file_path}`
       const res = await fetch(url)
       const buf = Buffer.from(await res.arrayBuffer())
-      const ext = file.file_path.split('.').pop() ?? 'jpg'
-      const path = join(INBOX_DIR, `${Date.now()}-${best.file_unique_id}.${ext}`)
+      const ext = (file.file_path.split('.').pop() ?? '').replace(/[^a-zA-Z0-9]/g, '') || 'jpg'
+      const uniqueId = (best.file_unique_id ?? '').replace(/[^a-zA-Z0-9_-]/g, '') || 'photo'
+      const path = join(INBOX_DIR, `${Date.now()}-${uniqueId}.${ext}`)
       mkdirSync(INBOX_DIR, { recursive: true })
       writeFileSync(path, buf)
       return path
