@@ -110,6 +110,11 @@ const PERMISSION_REPLY_RE = /^\s*(y|yes|n|no)\s+([a-km-z]{5})\s*$/i
 
 // TELEGRAM_API_ROOT: a self-hosted stand-in for the Bot API instead of api.telegram.org.
 const API_ROOT = (process.env.TELEGRAM_API_ROOT ?? 'https://api.telegram.org').replace(/\/+$/, '')
+// The token travels in every URL: plain http only to this machine.
+if (!/^https:\/\/|^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/.test(API_ROOT)) {
+  process.stderr.write(`telegram channel: TELEGRAM_API_ROOT must be https, or http on localhost\n`)
+  process.exit(1)
+}
 const bot = new Bot(TOKEN, { client: { apiRoot: API_ROOT } })
 let botUsername = ''
 
@@ -1731,8 +1736,9 @@ bot.on('message:photo', async ctx => {
       const url = `${API_ROOT}/file/bot${TOKEN}/${file.file_path}`
       const res = await fetch(url)
       const buf = Buffer.from(await res.arrayBuffer())
-      const ext = file.file_path.split('.').pop() ?? 'jpg'
-      const path = join(INBOX_DIR, `${Date.now()}-${best.file_unique_id}.${ext}`)
+      const ext = (file.file_path.split('.').pop() ?? '').replace(/[^a-zA-Z0-9]/g, '') || 'jpg'
+      const uniqueId = (best.file_unique_id ?? '').replace(/[^a-zA-Z0-9_-]/g, '') || 'photo'
+      const path = join(INBOX_DIR, `${Date.now()}-${uniqueId}.${ext}`)
       mkdirSync(INBOX_DIR, { recursive: true })
       writeFileSync(path, buf)
       return path

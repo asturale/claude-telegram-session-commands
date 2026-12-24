@@ -31,7 +31,9 @@ unset TELEGRAM_BOT_TOKEN TELEGRAM_API_ROOT
 # Usage: --settings "$(tg_settings '<extra JSON members>')"
 tg_settings() {
   local m=("$@")
-  [ "$TG_DIR" != "$HOME/.claude/channels/telegram" ] && m+=("\"env\":{\"TELEGRAM_STATE_DIR\":\"$TG_DIR\"}")
+  # json.dumps: the path goes into JSON as a value, whatever characters it holds
+  [ "$TG_DIR" != "$HOME/.claude/channels/telegram" ] && \
+    m+=("\"env\":{\"TELEGRAM_STATE_DIR\":$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$TG_DIR")}")
   local IFS=,; printf '{%s}' "${m[*]}"
 }
 CLAUDE_TG_STATE="$HOME/.local/state/claude-tg"
