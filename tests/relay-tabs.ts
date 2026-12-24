@@ -200,6 +200,34 @@ try {
   const shut = of('sendMessage').find(c => String(c.body.text).includes('9·zz closed'))
   check('told in the general chat', !!shut && shut.body.message_thread_id == null, shut?.body)
 
+  // 6c. Off the 💤 list (a week later) but its tab still there: a message in it still resumes the
+  // tab's newest conversation, not the "which session" picker. Telegram sends a message in a tab
+  // as a reply to the tab's first message, which the bot sent.
+  writeFileSync(join(dir, 'relay-topics.json'), JSON.stringify({ ...topicsFile(), 'ffff-old': 800, 'ffff-new': 800 }))
+  const inTab = (text: string) => queue.push({ message: {
+    message_id: mid++, date: 0, chat, from, text, message_thread_id: 800, is_topic_message: true,
+    reply_to_message: { message_id: 800, date: 0, chat, from: bot, forum_topic_created: { name: '💤 8·ff', icon_color: 0 } },
+    ...(text.startsWith('/') ? { entities: [{ type: 'bot_command', offset: 0, length: text.split(' ')[0].length }] } : {}),
+  } })
+  const sent = () => of('sendMessage').length
+  const before = sent()
+  inTab('/name ff')
+  await wait(() => of('sendMessage').slice(before).some(c => String(c.body.text).includes('is asleep')))
+  const asleep2 = of('sendMessage').slice(before).find(c => String(c.body.text).includes('is asleep'))
+  check('expired sleeper: a command offers resume', asleep2?.body.message_thread_id === 800 && asleep2?.body.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data === 'relay:wake:ffff-new', asleep2?.body)
+  inTab('still there?')
+  await wait(() => readFileSync(resumed, 'utf8').includes('ffff'))
+  check('expired sleeper: a message resumes the newest conversation of the tab', readFileSync(resumed, 'utf8').trim().split('\n').at(-1) === 'ffff-new', readFileSync(resumed, 'utf8'))
+  queue.push({ callback_query: { id: 'w2', from, chat_instance: 'x', data: 'relay:wake:ffff-new', message: { message_id: 4100, date: 0, chat, from: bot, text: 'asleep' } } })
+  await wait(() => of('answerCallbackQuery').some(c => c.body.callback_query_id === 'w2'))
+  check('the resume button after that does not resume it twice', readFileSync(resumed, 'utf8').trim().split('\n').filter(x => x.startsWith('ffff')).length === 1, readFileSync(resumed, 'utf8'))
+  await Bun.sleep(300)
+  check('no picker for a message in a tab', !of('sendMessage').slice(before).some(c => /Which session/.test(String(c.body.text))), of('sendMessage').slice(before).map(c => c.body.text))
+  check('nothing delivered to an open session', !old.got.includes('still there?') && !woke.got.includes('still there?'), { old: old.got, woke: woke.got })
+  const fwoke = await connect('ffff-woke')
+  await wait(() => fwoke.got.length >= 1)
+  check('resumed session gets the message, in its tab', fwoke.got.join('|') === 'still there?' && fwoke.topic === 800, { got: fwoke.got, topic: fwoke.topic })
+
   // 7. A tab the owner deleted (seen when renaming it) closes its session, and gets no new tab.
   const d = await connect('dddd')
   await wait(() => d.topic > 0)

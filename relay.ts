@@ -513,6 +513,24 @@ async function runRelay(): Promise<void> {
       return {}
     }
   }
+  // The conversation a tab without a session belongs to: its 💤 entry, or else (off the list
+  // after a week) the last conversation relay-topics.json gives that tab, still resumable.
+  // Not one in its grace period (`gone`), nor right after the relay started (sessions are still
+  // reconnecting and `gone` is empty): those may come back by themselves. Nor one being resumed.
+  const relayStarted = Date.now()
+  const asSleeper = (id: string, topic?: number): Sleeper => {
+    const name = loadNames()[id] ?? ''
+    return { name, title: name || 'this session', at: 0, topic }
+  }
+  const tabSleeper = (topic: number): [string, Sleeper] | undefined => {
+    const z = Object.entries(loadSleeping()).find(([, x]) => x.topic === topic)
+    if (z) return z
+    if (Date.now() - relayStarted < GRACE_MS || expectReady.some(e => e.topic === topic)) return
+    // A resumed fork is added after the conversation it continues: the last one is the newest.
+    const id = Object.entries(loadTopics()).filter(([, t]) => t === topic).at(-1)?.[0]
+    if (!id || !/^[A-Za-z0-9-]{1,40}$/.test(id) || gone.has(id) || clients.some(c => c.sessionId === id)) return
+    return [id, asSleeper(id, topic)]
+  }
   const saveSleeping = (all: Record<string, Sleeper>) => {
     try {
       writeFileSync(SLEEPING_FILE, JSON.stringify(all, null, 1))
@@ -752,8 +770,11 @@ async function runRelay(): Promise<void> {
     pushState()
   }
   // shortcut: a sleeper's tab outlives its 💤 entry (a week), until deleted by hand; fine for a few a week.
+  // A message there still resumes it: see `tabSleeper`.
   const dropTopic = (sessionId: string, topic: number | undefined) => {
     saveTopic(sessionId, 0)
+    // The conversations this one continued share its tab: off too, or a message there would resume them.
+    if (topic) for (const [id, t] of Object.entries(loadTopics())) if (t === topic && !clients.some(c => c.sessionId === id)) saveTopic(id, 0)
     const chat = topicChat()
     if (topic && chat && !clients.some(c => c.topic === topic)) {
       void topicCall('removing a tab', () => api.deleteForumTopic(chat, topic))
@@ -1640,7 +1661,8 @@ async function runRelay(): Promise<void> {
         break
       case 'wake': {
         const all = loadSleeping()
-        const z = Object.hasOwn(all, arg) ? all[arg] : undefined
+        const t = Object.hasOwn(all, arg) ? undefined : tabSleeper(loadTopics()[arg] ?? 0) // off the list, its tab still there
+        const z = Object.hasOwn(all, arg) ? all[arg] : t?.[0] === arg ? t[1] : undefined
         if (!z || !RESUME_CMD) {
           await answer(z ? 'Not configured (TELEGRAM_RESUME_CMD).' : 'Already resumed, or older than a week: see /resume.')
           break
@@ -1773,7 +1795,7 @@ async function runRelay(): Promise<void> {
         waking.updates.push(u)
         return
       }
-      const z = Object.entries(loadSleeping()).find(([, x]) => x.topic === tm.message_thread_id)
+      const z = tabSleeper(tm.message_thread_id)
       if (z) {
         const [id, sl] = z
         const text = tm.text ?? tm.caption ?? ''
