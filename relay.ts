@@ -515,7 +515,9 @@ async function runRelay(): Promise<void> {
   }
   // The conversation a tab without a session belongs to: its 💤 entry, or else (off the list
   // after a week) the last conversation relay-topics.json gives that tab, still resumable.
-  // Not one in its grace period (`gone`): that one may come back by itself.
+  // Not one in its grace period (`gone`), nor right after the relay started (sessions are still
+  // reconnecting and `gone` is empty): those may come back by themselves. Nor one being resumed.
+  const relayStarted = Date.now()
   const asSleeper = (id: string, topic?: number): Sleeper => {
     const name = loadNames()[id] ?? ''
     return { name, title: name || 'this session', at: 0, topic }
@@ -523,6 +525,7 @@ async function runRelay(): Promise<void> {
   const tabSleeper = (topic: number): [string, Sleeper] | undefined => {
     const z = Object.entries(loadSleeping()).find(([, x]) => x.topic === topic)
     if (z) return z
+    if (Date.now() - relayStarted < GRACE_MS || expectReady.some(e => e.topic === topic)) return
     // A resumed fork is added after the conversation it continues: the last one is the newest.
     const id = Object.entries(loadTopics()).filter(([, t]) => t === topic).at(-1)?.[0]
     if (!id || !/^[A-Za-z0-9-]{1,40}$/.test(id) || gone.has(id) || clients.some(c => c.sessionId === id)) return
@@ -770,6 +773,8 @@ async function runRelay(): Promise<void> {
   // A message there still resumes it: see `tabSleeper`.
   const dropTopic = (sessionId: string, topic: number | undefined) => {
     saveTopic(sessionId, 0)
+    // The conversations this one continued share its tab: off too, or a message there would resume them.
+    if (topic) for (const [id, t] of Object.entries(loadTopics())) if (t === topic && !clients.some(c => c.sessionId === id)) saveTopic(id, 0)
     const chat = topicChat()
     if (topic && chat && !clients.some(c => c.topic === topic)) {
       void topicCall('removing a tab', () => api.deleteForumTopic(chat, topic))
