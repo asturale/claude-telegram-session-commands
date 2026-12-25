@@ -208,6 +208,10 @@ out = {}
 for arg in sys.argv[1:]: merge(out, json.loads(arg))
 print(json.dumps(out))' "${settings[@]}" "$(tg_settings)") || { echo "bad settings: ${settings[*]}"; exit 1; }
 [ "$merged" != "{}" ] && extra+=(--settings "$merged")
+# A conversation that ran in another channel before (another state dir) remembers that channel's chat:
+# name this one's, or its first reply goes to a chat this channel refuses.
+owner_chat=$(python3 -c 'import json,sys; a=json.load(open(sys.argv[1])).get("allowFrom") or []; print(a[0] if len(a) == 1 and str(a[0]).lstrip("-").isdigit() else "")' "$TG_DIR/access.json" 2>/dev/null)
+[ -n "$owner_chat" ] && [ -n "$prompt" ] && prompt="$prompt In this channel the user's chat_id is $owner_chat: send every reply there, also if earlier messages in this conversation used another chat."
 start() {
   out=$(cd "$start_dir" && claude --bg --channels "$CHANNEL" --name telegram --model "$model" \
       --permission-mode "$perm" "${extra[@]}" "$prompt" 2>&1)
