@@ -169,7 +169,9 @@ your own, some notes from building that set:
   If the new session fails to start, the old one keeps running.
 - **Authentication**: background sessions run under a supervisor daemon that
   `claude --bg` starts on demand, and they inherit that daemon's environment,
-  not the environment of the script that asked for them. The daemon exits when
+  not the environment of the script that asked for them. (The plugin therefore
+  lets the `TELEGRAM_*` settings in the state directory's `.env` win over that
+  inherited environment, so an edit there reaches the next session.) The daemon exits when
   its last session closes, so the next `claude --bg` starts a fresh one from
   whichever script happens to run it. If you sign in with a long-lived token
   (`claude setup-token`, `CLAUDE_CODE_OAUTH_TOKEN`), set it in every script
