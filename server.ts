@@ -48,6 +48,9 @@ try {
     if (dotenv.TELEGRAM_API_ROOT) process.env.TELEGRAM_API_ROOT = dotenv.TELEGRAM_API_ROOT
     else delete process.env.TELEGRAM_API_ROOT
   }
+  // The choice lists too: an environment inherited from an older session (the background daemon
+  // keeps the one it started with) would otherwise offer models this .env no longer lists.
+  for (const k of ['TELEGRAM_MODELS', 'TELEGRAM_MODES', 'TELEGRAM_EFFORTS']) if (dotenv[k]) process.env[k] = dotenv[k]
   for (const [k, v] of Object.entries(dotenv)) if (process.env[k] === undefined) process.env[k] = v
 } catch {}
 
