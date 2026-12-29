@@ -31,7 +31,7 @@ const ACCESS_FILE = join(STATE_DIR, 'access.json')
 const APPROVED_DIR = join(STATE_DIR, 'approved')
 const ENV_FILE = join(STATE_DIR, '.env')
 
-// Load ~/.claude/channels/telegram/.env into process.env. Real env wins.
+// Load ~/.claude/channels/telegram/.env into process.env. Its TELEGRAM_* settings win (see below); for anything else the real env wins.
 // Plugin-spawned servers don't get an env block — this is where the token lives.
 try {
   // Token is a credential — lock to owner. No-op on Windows (would need ACLs).
@@ -48,6 +48,13 @@ try {
     if (dotenv.TELEGRAM_API_ROOT) process.env.TELEGRAM_API_ROOT = dotenv.TELEGRAM_API_ROOT
     else delete process.env.TELEGRAM_API_ROOT
   }
+  // The .env's TELEGRAM_* settings win too: background sessions inherit the environment of the daemon
+  // that spawned them, which keeps the one it started with, so an edit to .env would otherwise not
+  // reach new sessions (the model list, a command path). Set per session on purpose: the other three.
+  const PER_SESSION = new Set(['TELEGRAM_STATE_DIR', 'TELEGRAM_SESSION_PID', 'TELEGRAM_SESSION_ID'])
+  for (const [k, v] of Object.entries(dotenv)) if (k.startsWith('TELEGRAM_') && !PER_SESSION.has(k)) process.env[k] = v
+  // A choice list taken out of .env means its default, not an inherited old list.
+  for (const k of ['TELEGRAM_MODELS', 'TELEGRAM_MODES', 'TELEGRAM_EFFORTS']) if (!(k in dotenv)) delete process.env[k]
   for (const [k, v] of Object.entries(dotenv)) if (process.env[k] === undefined) process.env[k] = v
 } catch {}
 
